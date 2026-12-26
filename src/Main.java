@@ -110,9 +110,11 @@ public class Main {
     }
 
     public boolean checkTools() {
-        if ("fpsprops".equals(mode) && findFpsSmali() == null) {
-            System.out.println(tagErr("ERRO") + " Phone_GamesPropsUtils.smali nao encontrado em " + fpsDir + ", " + baseDir + " ou embutido no patcher.dex");
-            return false;
+        if ("fpsprops".equals(mode)) {
+            if (findFpsSmali() == null) {
+                System.out.println(tagErr("ERRO") + " Phone_GamesPropsUtils.smali nao encontrado em " + fpsDir + ", " + baseDir + " ou embutido no patcher.dex");
+                return false;
+            }
         }
         return true;
     }
@@ -144,7 +146,10 @@ public class Main {
 
     private void prepareInputJars() {
         for (String jar : targetJars) {
-            List<Path> candidates = Arrays.asList(inputDir.resolve(jar), baseDir.resolve(jar));
+            List<Path> candidates = Arrays.asList(
+                inputDir.resolve(jar),
+                baseDir.resolve(jar)
+            );
             Path dstWork = workDir.resolve(jar);
             for (Path src : candidates) {
                 if (Files.isRegularFile(src)) {
@@ -171,8 +176,11 @@ public class Main {
                 existing.add(jar);
                 System.out.println(tagOk("OK") + " " + jar + " pronto");
             } else {
-                System.out.println(tagErr("FALTA") + " " + jar + " nao encontrado.");
+                System.out.println(tagErr("FALTA") + " " + jar + " nao encontrado. Coloque em " + inputDir.resolve(jar) + " ou " + baseDir.resolve(jar) + ".");
             }
+        }
+        if (existing.isEmpty()) {
+            System.out.println(tagErr("ERRO") + " Nenhum arquivo necessario encontrado para executar esta opcao.");
         }
         return existing;
     }
@@ -225,6 +233,7 @@ public class Main {
     }
 
     private void markDirtyForFile(Path smaliFile) {
+        if (smaliFile == null) return;
         Path cur = smaliFile;
         while (cur != null && cur.getParent() != null) {
             String name = cur.getFileName().toString();
@@ -288,7 +297,10 @@ public class Main {
     }
 
     private static int readIntLE(byte[] b, int off) {
-        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8) | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
+        return (b[off] & 0xFF)
+            | ((b[off + 1] & 0xFF) << 8)
+            | ((b[off + 2] & 0xFF) << 16)
+            | ((b[off + 3] & 0xFF) << 24);
     }
 
     private static int countUleb128Bytes(byte[] b, int off) {
@@ -307,24 +319,30 @@ public class Main {
             String nb = b.getFileName().toString();
             int pa = "classes.dex".equals(na) ? 0 : 1;
             int pb = "classes.dex".equals(nb) ? 0 : 1;
-            return pa != pb ? Integer.compare(pa, pb) : na.compareTo(nb);
+            if (pa != pb) return Integer.compare(pa, pb);
+            return na.compareTo(nb);
         });
-        if (dexFiles.isEmpty()) return true;
 
-        Set<String> targets = getTargetDescriptorsForJar(jarName);
+        if (dexFiles.isEmpty()) {
+            System.out.println("[INFO] Sem arquivos DEX em " + jarName);
+            return true;
+        }
+
+        Set<String> targetDescriptors = getTargetDescriptorsForJar(jarName);
         List<Path> dexToUnpack = new ArrayList<>();
         for (Path dexFile : dexFiles) {
             String fileName = dexFile.getFileName().toString();
-            if ("classes.dex".equals(fileName) || targets.isEmpty() || dexContainsAnyDescriptor(dexFile, targets)) {
+            if ("classes.dex".equals(fileName) || targetDescriptors.isEmpty() || dexContainsAnyDescriptor(dexFile, targetDescriptors)) {
                 dexToUnpack.add(dexFile);
             } else {
-                System.out.println("  " + tagErr("SKIP") + " " + fileName + " (sem classes alvo)");
+                System.out.println("  " + tagErr("SKIP") + " " + fileName + " (sem classes alvo para " + mode + ")");
             }
         }
 
         int threads = Math.min(3, Math.max(1, dexToUnpack.size()));
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         List<Future<String>> futures = new ArrayList<>();
+
         for (Path dexFile : dexToUnpack) {
             futures.add(pool.submit(() -> {
                 String fileName = dexFile.getFileName().toString();
@@ -332,22 +350,28 @@ public class Main {
                 Path smaliDir = jarDir.resolve("smali_" + dexName);
                 deleteRecursively(smaliDir);
                 Files.createDirectories(smaliDir);
+
                 boolean ok = runBaksmali(dexFile, smaliDir);
-                return ok
-                    ? "  " + tagOk("OK") + " " + fileName + " -> " + smaliDir.getFileName()
-                    : "  " + tagErr("ERRO") + " Falha no baksmali em " + fileName;
+                if (ok) {
+                    return "  " + tagOk("OK") + " " + fileName + " -> " + smaliDir.getFileName();
+                } else {
+                    return "  " + tagErr("ERRO") + " Falha no baksmali em " + fileName;
+                }
             }));
         }
-        pool.shutdown();
 
+        pool.shutdown();
         boolean allOk = true;
         for (Future<String> f : futures) {
             try {
                 String line = f.get();
                 System.out.println(line);
-                if (line.contains("Falha no baksmali")) allOk = false;
+                if (line.contains("Falha no baksmali")) {
+                    allOk = false;
+                }
             } catch (Exception e) {
                 allOk = false;
+                System.out.println("  " + tagErr("ERRO") + " Excecao na decompilacao paralela: " + e.getMessage());
             }
         }
         return allOk;
@@ -355,7 +379,12 @@ public class Main {
 
     private boolean runBaksmali(Path dexPath, Path smaliDir) {
         try {
-            org.jf.baksmali.Main.main(new String[]{"d", dexPath.toAbsolutePath().toString(), "-o", smaliDir.toAbsolutePath().toString()});
+            org.jf.baksmali.Main.main(new String[]{
+                "d",
+                dexPath.toAbsolutePath().toString(),
+                "-o",
+                smaliDir.toAbsolutePath().toString()
+            });
             return true;
         } catch (Throwable t) {
             t.printStackTrace();
@@ -365,7 +394,14 @@ public class Main {
 
     private boolean runSmali(Path smaliDir, Path outDex) {
         try {
-            org.jf.smali.Main.main(new String[]{"a", smaliDir.toAbsolutePath().toString(), "-o", outDex.toAbsolutePath().toString(), "--api", String.valueOf(smaliApiLevel)});
+            org.jf.smali.Main.main(new String[]{
+                "a",
+                smaliDir.toAbsolutePath().toString(),
+                "-o",
+                outDex.toAbsolutePath().toString(),
+                "--api",
+                String.valueOf(smaliApiLevel)
+            });
             return Files.exists(outDex);
         } catch (Throwable t) {
             t.printStackTrace();
@@ -399,26 +435,66 @@ public class Main {
         List<Path> list = new ArrayList<>();
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(unpackedRoot)) {
             for (Path p : ds) {
-                if (Files.isDirectory(p) && p.getFileName().toString().startsWith("smali_classes")) list.add(p);
+                if (Files.isDirectory(p) && p.getFileName().toString().startsWith("smali_classes")) {
+                    list.add(p);
+                }
             }
         } catch (IOException ignored) {}
-        list.sort(Comparator.comparing(p -> p.getFileName().toString()));
+        list.sort((a, b) -> {
+            String na = a.getFileName().toString();
+            String nb = b.getFileName().toString();
+            int pa = "smali_classes".equals(na) ? 0 : 1;
+            int pb = "smali_classes".equals(nb) ? 0 : 1;
+            if (pa != pb) return Integer.compare(pa, pb);
+            return na.compareTo(nb);
+        });
         return list;
     }
 
-    public void applySelectedPatch() throws IOException {
-        if ("fcm_fix".equals(mode)) {
-            applyFcmDelayFix();
+    private void applyDeviceLevelPatch() throws IOException {
+        Path mb = workDir.resolve("miui_booster_unpacked");
+        if (!Files.isDirectory(mb)) {
+            recordSkip("DeviceLevelUtils.smali", "miui_booster_unpacked nao encontrado");
+            return;
         }
-        Path reportPath = outputDir.resolve(reportName);
-        writeUtf8(reportPath, buildJsonReport());
+        List<Path> targets = findFilesByName(mb, "DeviceLevelUtils.smali");
+        if (targets.isEmpty()) {
+            recordSkip("DeviceLevelUtils.smali", "nao encontrado em MiuiBooster.jar");
+            return;
+        }
+        String replacementBlock =
+            ".method public initDeviceLevel()V\n" +
+            "    .registers 2\n\n" +
+            "    const-string v0, \"v:1,c:3,g:3\"\n\n" +
+            "    invoke-direct {p0, v0}, Lcom/miui/performance/DeviceLevelUtils;->parseDeviceLevelList(Ljava/lang/String;)V\n\n" +
+            "    return-void\n" +
+            ".end method";
+        Pattern methodPattern = Pattern.compile(
+            "^[ \\t]*\\.method[^\\r\\n]*\\binitDeviceLevel\\(\\)V\\b[^\\r\\n]*\\r?\\n.*?^[ \\t]*\\.end method\\b[^\\r\\n]*",
+            Pattern.MULTILINE | Pattern.DOTALL
+        );
+        for (Path tgt : targets) {
+            String content = readUtf8(tgt);
+            Matcher m = methodPattern.matcher(content);
+            int count = 0;
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                count++;
+                m.appendReplacement(sb, Matcher.quoteReplacement(replacementBlock));
+            }
+            m.appendTail(sb);
+            if (count > 0) {
+                writeUtf8(tgt, sb.toString());
+                recordPatch(tgt, tgt.getFileName().toString(), "initDeviceLevel()V substituido (" + count + ")");
+            } else {
+                recordSkip(tgt.getFileName().toString(), "metodo initDeviceLevel()V nao encontrado");
+            }
+        }
     }
 
     private void applyFcmDelayFix() throws IOException {
-        Path miuiDir = workDir.resolve(unpackDirs.get("miui-services.jar"));
-        if (!Files.isDirectory(miuiDir)) {
-            recordSkip("miui-services.jar", "diretorio descompactado nao encontrado");
-        } else {
+        Path miuiDir = workDir.resolve("miui_services_unpacked");
+        if (Files.isDirectory(miuiDir)) {
             for (String clsName : Arrays.asList("BroadcastQueueModernStubImpl.smali", "ProcessManagerService.smali", "ProcessSceneCleaner.smali")) {
                 List<Path> targets = findFilesByName(miuiDir, clsName);
                 if (targets.isEmpty()) {
@@ -444,7 +520,6 @@ public class Main {
                 }
             }
         }
-
         Path pkDir = workDir.resolve(unpackDirs.get("PowerKeeper.apk"));
         if (!Files.isDirectory(pkDir)) {
             recordSkip("PowerKeeper.apk", "diretorio descompactado nao encontrado");
@@ -462,7 +537,6 @@ public class Main {
                 }
             }
         }
-
         List<Path> netdTargets = findFilesByName(pkDir, "NetdExecutor.smali");
         if (netdTargets.isEmpty()) {
             recordSkip("NetdExecutor.smali", "nao encontrado em PowerKeeper.apk");
@@ -480,7 +554,6 @@ public class Main {
         }
     }
 
-
     private boolean injectAfterLocalsSimple(Path file, String methodSig, String insn) throws IOException {
         String content = readUtf8(file);
         int idx = content.indexOf(methodSig);
@@ -489,18 +562,26 @@ public class Main {
         if (endIdx < 0) return false;
         String block = content.substring(idx, endIdx);
         if (block.contains(insn)) return false;
-        Matcher m = Pattern.compile("[ \\t]*\\.locals \\d+\\r?\\n").matcher(block);
+        Matcher m = Pattern.compile("([ \\t]*\\.locals \\d+\\r?\\n)").matcher(block);
         if (!m.find()) return false;
         String injected = block.substring(0, m.end()) + "    " + insn + "\n" + block.substring(m.end());
         writeUtf8(file, content.substring(0, idx) + injected + content.substring(endIdx));
         return true;
     }
 
+    public void applySelectedPatch() throws IOException {
+        if ("devicelevel".equals(mode)) applyDeviceLevelPatch();
+        else if ("fcm_fix".equals(mode)) applyFcmDelayFix();
+        writeUtf8(outputDir.resolve(reportName), buildJsonReport());
+    }
+
     public boolean repackAllClasses() {
         boolean allOk = true;
+        System.out.println("\nRecompilando classes DEX (Android " + androidVersion + ")");
         for (Map.Entry<String, String> entry : unpackDirs.entrySet()) {
             String jarName = entry.getKey();
             if (!targetJars.contains(jarName)) continue;
+
             Path dir = workDir.resolve(entry.getValue());
             List<Path> smaliDirs = listSmaliDirs(dir);
             if (smaliDirs.isEmpty()) continue;
@@ -508,13 +589,18 @@ public class Main {
             Set<String> dirty = dirtyDexByJar.getOrDefault(entry.getValue(), Collections.emptySet());
             List<Path> dirtyDirs = new ArrayList<>();
             for (Path smaliDir : smaliDirs) {
-                if (dirty.contains(smaliDir.getFileName().toString())) dirtyDirs.add(smaliDir);
-                else deleteRecursively(smaliDir);
+                if (dirty.contains(smaliDir.getFileName().toString())) {
+                    dirtyDirs.add(smaliDir);
+                } else {
+                    deleteRecursively(smaliDir);
+                }
             }
             if (dirtyDirs.isEmpty()) {
-                System.out.println("  " + tagOk("OK") + " " + jarName + ": sem classes alteradas");
+                System.out.println("  " + tagOk("OK") + " " + jarName + ": sem classes alteradas (recompilacao DEX ignorada)");
                 continue;
             }
+            System.out.println("\n  Recompilando DEX alterados de " + jarName + " (" + dirtyDirs.size() + ")...");
+            boolean hasError = false;
             int poolSize = Math.min(3, dirtyDirs.size());
             ExecutorService pool = Executors.newFixedThreadPool(poolSize);
             List<Future<Boolean>> futures = new ArrayList<>();
@@ -523,15 +609,25 @@ public class Main {
                     String outName = smaliDir.getFileName().toString().replaceFirst("^smali_", "") + ".dex";
                     Path outDex = smaliDir.getParent().resolve(outName);
                     boolean ok = runSmali(smaliDir, outDex);
-                    if (ok) deleteRecursively(smaliDir);
-                    return ok;
+                    if (ok) {
+                        deleteRecursively(smaliDir);
+                        System.out.println("    " + tagOk("OK") + " " + jarName + ": " + outName + " compilado");
+                        return true;
+                    } else {
+                        System.out.println("    " + tagErr("ERRO") + " " + jarName + ": erro em " + smaliDir.getFileName());
+                        return false;
+                    }
                 }));
             }
             pool.shutdown();
             for (Future<Boolean> f : futures) {
                 try {
-                    if (!f.get()) allOk = false;
+                    if (!f.get()) {
+                        hasError = true;
+                        allOk = false;
+                    }
                 } catch (Exception e) {
+                    hasError = true;
                     allOk = false;
                 }
             }
@@ -551,15 +647,44 @@ public class Main {
                     @Override
                     public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                         String rel = dirPath.relativize(file).toString().replace('\\', '/');
-                        zos.putNextEntry(new ZipEntry(rel));
-                        Files.copy(file, zos);
-                        zos.closeEntry();
+                        ZipEntry ze = new ZipEntry(rel);
+                        if ("resources.arsc".equals(rel)) {
+                            writeStoredStreamEntry(zos, file, ze);
+                        } else {
+                            zos.putNextEntry(ze);
+                            try (InputStream is = new BufferedInputStream(Files.newInputStream(file))) {
+                                byte[] buf = new byte[65536];
+                                int n;
+                                while ((n = is.read(buf)) > 0) zos.write(buf, 0, n);
+                            }
+                            zos.closeEntry();
+                        }
                         return FileVisitResult.CONTINUE;
                     }
                 });
             }
             deleteRecursively(dirPath);
         }
+    }
+
+    private static void writeStoredStreamEntry(ZipOutputStream zos, Path file, ZipEntry ze) throws IOException {
+        long size = Files.size(file);
+        CRC32 crc = new CRC32();
+        byte[] buf = new byte[65536];
+        try (InputStream is = new BufferedInputStream(Files.newInputStream(file))) {
+            int n;
+            while ((n = is.read(buf)) > 0) crc.update(buf, 0, n);
+        }
+        ze.setMethod(ZipEntry.STORED);
+        ze.setSize(size);
+        ze.setCompressedSize(size);
+        ze.setCrc(crc.getValue());
+        zos.putNextEntry(ze);
+        try (InputStream is = new BufferedInputStream(Files.newInputStream(file))) {
+            int n;
+            while ((n = is.read(buf)) > 0) zos.write(buf, 0, n);
+        }
+        zos.closeEntry();
     }
 
     public void cleanup() {
