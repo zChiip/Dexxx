@@ -21,8 +21,8 @@ jobs:
       - name: Download smali & baksmali fatjars
         run: |
           mkdir -p libs build/classes build/dex
-          curl -fL -o libs/smali.jar https://repo1.maven.org/maven2/org/smali/smali/2.5.2/smali-2.5.2-fat.jar
-          curl -fL -o libs/baksmali.jar https://repo1.maven.org/maven2/org/smali/baksmali/2.5.2/baksmali-2.5.2-fat.jar
+          curl -fL -o libs/smali.jar https://bitbucket.org/JesusFreke/smali/downloads/smali-2.5.2.jar
+          curl -fL -o libs/baksmali.jar https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar
 
       - name: Compile Main.java
         run: |
