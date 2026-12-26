@@ -21,19 +21,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: libs
-          key: smali-2.5.2-v8
+          key: smali-2.5.2-dexlib2-v9
 
       - name: Build patcher.dex
         run: |
           set -euo pipefail
           mkdir -p libs build/merged/smali build/merged/baksmali build/merged/out build/classes build/dex dist
           VER="2.5.2"
-          BASE="https://repo1.maven.org/maven2/org/smali"
           if [ ! -f libs/smali.jar ]; then
-            curl -fL -o libs/smali.jar "${BASE}/smali/${VER}/smali-${VER}-fat.jar" || curl -fL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
+            curl -fSL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
           fi
           if [ ! -f libs/baksmali.jar ]; then
-            curl -fL -o libs/baksmali.jar "${BASE}/baksmali/${VER}/baksmali-${VER}-fat.jar" || curl -fL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
+            curl -fSL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
           fi
           unzip -t libs/smali.jar >/dev/null
           unzip -t libs/baksmali.jar >/dev/null
@@ -42,13 +41,20 @@ jobs:
           mkdir -p build/merged/smali build/merged/baksmali build/merged/out build/classes build/dex dist
           unzip -q libs/smali.jar -d build/merged/smali
           unzip -q libs/baksmali.jar -d build/merged/baksmali
-          rm -rf build/merged/smali/META-INF/*.SF build/merged/smali/META-INF/*.DSA build/merged/smali/META-INF/*.RSA build/merged/baksmali/META-INF
+
+          rm -rf build/merged/smali/META-INF/*.SF build/merged/smali/META-INF/*.DSA build/merged/smali/META-INF/*.RSA
+          rm -rf build/merged/baksmali/META-INF/*.SF build/merged/baksmali/META-INF/*.DSA build/merged/baksmali/META-INF/*.RSA
+
+          # Use baksmali's Guava and dexlib2 consistently across both tools
           rm -rf build/merged/smali/com/google/common
+          rm -rf build/merged/smali/org/jf/dexlib2
+          rm -rf build/merged/smali/org/jf/util
+
           cp -r build/merged/smali/. build/merged/out/
           cp -r build/merged/baksmali/. build/merged/out/
           jar --create --file build/merged/smali-baksmali-merged.jar -C build/merged/out .
 
-          javac -source 11 -target 11 -cp build/merged/smali-baksmali-merged.jar -d build/classes src/Main.java
+          javac --release 11 -cp build/merged/smali-baksmali-merged.jar -d build/classes src/Main.java
 
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 --output build/dex $(find build/classes -name "*.class") build/merged/smali-baksmali-merged.jar
