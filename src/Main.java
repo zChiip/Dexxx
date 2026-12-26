@@ -1199,7 +1199,7 @@ public class Main {
                 } else {
                     for (Path tgt : targets) {
                         String content = readUtf8(tgt);
-                        Matcher m = Pattern.compile("sget-boolean ([vp]\d+), Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z").matcher(content);
+                        Matcher m = Pattern.compile("sget-boolean ([vp]\\d+), Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z").matcher(content);
                         int count = 0;
                         StringBuffer sb = new StringBuffer();
                         while (m.find()) {
@@ -1243,7 +1243,7 @@ public class Main {
                     int changes = 0;
 
                     Matcher m1 = Pattern.compile(
-                        "^[ \t]*\.method public static isCnModel\(\)Z\b[^\r\n]*\r?\n.*?^[ \t]*\.end method\b",
+                        "^[ \\t]*\\.method public static isCnModel\\(\\)Z\\b[^\\r\\n]*\\r?\\n.*?^[ \\t]*\\.end method\\b",
                         Pattern.MULTILINE | Pattern.DOTALL
                     ).matcher(updated);
                     if (m1.find()) {
@@ -1252,7 +1252,7 @@ public class Main {
                     }
 
                     Matcher m2 = Pattern.compile(
-                        "^[ \t]*\.method public static setCnModel\(Z\)V\b[^\r\n]*\r?\n.*?^[ \t]*\.end method\b",
+                        "^[ \\t]*\\.method public static setCnModel\\(Z\\)V\\b[^\\r\\n]*\\r?\\n.*?^[ \\t]*\\.end method\\b",
                         Pattern.MULTILINE | Pattern.DOTALL
                     ).matcher(updated);
                     if (m2.find()) {
@@ -1271,9 +1271,7 @@ public class Main {
         }
 
         // 2. PowerKeeper.apk
-        Path pkDir = workDir.resolve("pk_classes".replace("pk_classes", "powerkeeper_unpacked"));
-        // Note: unpackDirs maps PowerKeeper.apk -> powerkeeper_unpacked? Check map below.
-        pkDir = workDir.resolve(unpackDirs.get("PowerKeeper.apk"));
+        Path pkDir = workDir.resolve(unpackDirs.get("PowerKeeper.apk"));
         if (!Files.isDirectory(pkDir)) {
             recordSkip("PowerKeeper.apk", "diretorio descompactado nao encontrado");
             return;
@@ -1308,14 +1306,14 @@ public class Main {
                     for (Path tgt : targets) {
                         String content = readUtf8(tgt);
                         Matcher m = Pattern.compile(
-                            "(^[ \t]*\.method[^\r\n]*applySleepConfig[^\r\n]*\r?\n)(.*?)(^[ \t]*\.end method\b)",
+                            "(^[ \\t]*\\.method[^\\r\\n]*applySleepConfig[^\\r\\n]*\\r?\\n)(.*?)(^[ \\t]*\\.end method\\b)",
                             Pattern.MULTILINE | Pattern.DOTALL
                         ).matcher(content);
                         if (m.find()) {
                             String body = m.group(2);
                             String patchedBody = body
-                                .replaceAll("[^\r\n]*WifiManager;->setWifiEnabled\(Z\)Z[^\r\n]*", "    nop")
-                                .replaceAll("[^\r\n]*CommonAdapter;->setDataEnabled\(Landroid/telephony/TelephonyManager;Z\)V[^\r\n]*", "    nop");
+                                .replaceAll("[^\\r\\n]*WifiManager;->setWifiEnabled\\(Z\\)Z[^\\r\\n]*", "    nop")
+                                .replaceAll("[^\\r\\n]*CommonAdapter;->setDataEnabled\\(Landroid/telephony/TelephonyManager;Z\\)V[^\\r\\n]*", "    nop");
                             if (!patchedBody.equals(body)) {
                                 String updated = content.substring(0, m.start(2)) + patchedBody + content.substring(m.end(2));
                                 writeUtf8(tgt, updated);
@@ -1341,7 +1339,7 @@ public class Main {
         String block = content.substring(idx, endIdx);
         if (block.contains(insn)) return false;
 
-        Matcher m = Pattern.compile("([ \t]*\.locals \d+\r?\n)").matcher(block);
+        Matcher m = Pattern.compile("([ \\t]*\\.locals \\d+\\r?\\n)").matcher(block);
         if (!m.find()) return false;
 
         String injected = block.substring(0, m.end()) + "    " + insn + "\n" + block.substring(m.end());
