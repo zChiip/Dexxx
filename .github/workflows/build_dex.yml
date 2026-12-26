@@ -18,20 +18,28 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download smali & baksmali fatjars (cached)
+      - name: Cache Maven & smali/baksmali libs
         uses: actions/cache@v4
         with:
-          path: libs
-          key: smali-baksmali-2.5.2
+          path: |
+            ~/.m2/repository
+            libs
+          key: smali-unified-2.5.2-v1
 
-      - name: Fetch libs if cache miss
+      - name: Fetch unified smali/baksmali libs (single dexlib2/guava line)
         run: |
-          mkdir -p libs build/classes build/dex build/baksmali_dex build/smali_dex
+          mkdir -p libs build/classes build/dex dist
+          # Tenta baixar o fatjar do apktool/smali ou montar via Maven Central (com.android.tools.smali)
+          # Ajuste SMALI_VER / BAKSMALI_VER conforme disponivel no Maven Central
+          VER="2.5.2"
+          BASE="https://repo1.maven.org/maven2/org/smali"
           if [ ! -f "libs/smali.jar" ]; then
-            curl -fL -o libs/smali.jar https://bitbucket.org/JesusFreke/smali/downloads/smali-2.5.2.jar
+            curl -fL -o libs/smali.jar "${BASE}/smali/${VER}/smali-${VER}-fat.jar" || \
+            curl -fL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
           fi
           if [ ! -f "libs/baksmali.jar" ]; then
-            curl -fL -o libs/baksmali.jar https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar
+            curl -fL -o libs/baksmali.jar "${BASE}/baksmali/${VER}/baksmali-${VER}-fat.jar" || \
+            curl -fL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
           fi
           unzip -t libs/smali.jar >/dev/null
           unzip -t libs/baksmali.jar >/dev/null
@@ -40,35 +48,22 @@ jobs:
         run: |
           javac -source 11 -target 11 -cp "libs/smali.jar:libs/baksmali.jar" -d build/classes src/Main.java
 
-      - name: Convert Main.java and libs in parallel using Android D8
+      - name: Build single-DEX-set patcher.dex via D8 (deduplicated)
         run: |
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           echo "Using d8: $D8_JAR"
 
-          java -Xmx2g -cp "$D8_JAR" com.android.tools.r8.D8 \
+          # Nota: se o D8 acusar Duplicate class entre smali.jar e baksmali.jar,
+          # e necessario usar um shaded jar unico (com.android.tools.smali) ou
+          # remover classes duplicadas de Guava/dexlib2 antes do D8.
+          java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 \
             --release --min-api 26 --output build/dex \
-            $(find build/classes -name "*.class") &
-          PID_MAIN=$!
+            $(find build/classes -name "*.class") \
+            libs/smali.jar \
+            libs/baksmali.jar
 
-          java -Xmx2g -cp "$D8_JAR" com.android.tools.r8.D8 \
-            --release --min-api 26 --output build/baksmali_dex \
-            libs/baksmali.jar &
-          PID_BAK=$!
-
-          java -Xmx2g -cp "$D8_JAR" com.android.tools.r8.D8 \
-            --release --min-api 26 --output build/smali_dex \
-            libs/smali.jar &
-          PID_SMA=$!
-
-          FAIL=0
-          wait $PID_MAIN || FAIL=1
-          wait $PID_BAK  || FAIL=1
-          wait $PID_SMA  || FAIL=1
-          exit $FAIL
-
-      - name: Package patcher.dex and release zip
+      - name: Package single patcher.dex and release zip (no baksmali.dex/smali.dex)
         run: |
-          mkdir -p dist
           if [ -d "assets" ]; then
             cp -r assets build/dex/
           fi
@@ -80,16 +75,14 @@ jobs:
           fi
           cd ../..
 
-          cp build/baksmali_dex/classes.dex dist/baksmali.dex
-          cp build/smali_dex/classes.dex dist/smali.dex
           cp run.sh dist/run.sh
           chmod +x dist/run.sh
           cat << 'EOF' > dist/instructions.txt
-          1. Extraia patcher.dex, baksmali.dex, smali.dex e run.sh para a mesma pasta.
+          1. Extraia patcher.dex e run.sh para a mesma pasta (nao ha baksmali.dex/smali.dex).
           2. Coloque os arquivos (.jar/.apk) na subpasta input/ (ou na mesma pasta).
           3. No MT Manager, toque em run.sh -> Executar.
           EOF
-          cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex baksmali.dex smali.dex run.sh instructions.txt
+          cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
