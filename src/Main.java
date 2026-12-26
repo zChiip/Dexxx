@@ -426,7 +426,7 @@ public class Main {
                 } else {
                     for (Path tgt : targets) {
                         String content = readUtf8(tgt);
-                        Matcher m = Pattern.compile("sget-boolean ([vp]\d+), Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z").matcher(content);
+                        Matcher m = Pattern.compile("sget-boolean ([vp]\\d+), Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z").matcher(content);
                         int count = 0;
                         StringBuffer sb = new StringBuffer();
                         while (m.find()) {
@@ -450,16 +450,50 @@ public class Main {
             recordSkip("PowerKeeper.apk", "diretorio descompactado nao encontrado");
             return;
         }
-        for (String clsName : Arrays.asList("GmsObserver.smali", "NetdExecutor.smali")) {
-            List<Path> targets = findFilesByName(pkDir, clsName);
-            if (targets.isEmpty()) {
-                recordSkip(clsName, "nao encontrado em PowerKeeper.apk");
-            } else {
-                for (Path tgt : targets) {
-                    recordPatch(tgt, clsName, "verificado");
+        List<Path> gmsTargets = findFilesByName(pkDir, "GmsObserver.smali");
+        if (gmsTargets.isEmpty()) {
+            recordSkip("GmsObserver.smali", "nao encontrado em PowerKeeper.apk");
+        } else {
+            for (Path tgt : gmsTargets) {
+                if (injectAfterLocalsSimple(tgt, ".method private onGoogleReachabilityChanged(Z)V", "const/4 p1, 0x1")) {
+                    recordPatch(tgt, "GmsObserver.smali", "onGoogleReachabilityChanged -> true");
+                } else {
+                    recordSkip("GmsObserver.smali", "metodo nao encontrado ou ja aplicado");
                 }
             }
         }
+
+        List<Path> netdTargets = findFilesByName(pkDir, "NetdExecutor.smali");
+        if (netdTargets.isEmpty()) {
+            recordSkip("NetdExecutor.smali", "nao encontrado em PowerKeeper.apk");
+        } else {
+            for (Path tgt : netdTargets) {
+                int c = 0;
+                if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized enableFirewallStandbyChain()V", "return-void")) c++;
+                if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized setGmsDnsBlockerState(IZ)V", "return-void")) c++;
+                if (c > 0) {
+                    recordPatch(tgt, "NetdExecutor.smali", c + " bloqueio(s) de rede neutralizado(s)");
+                } else {
+                    recordSkip("NetdExecutor.smali", "metodos nao encontrados ou ja aplicados");
+                }
+            }
+        }
+    }
+
+
+    private boolean injectAfterLocalsSimple(Path file, String methodSig, String insn) throws IOException {
+        String content = readUtf8(file);
+        int idx = content.indexOf(methodSig);
+        if (idx < 0) return false;
+        int endIdx = content.indexOf(".end method", idx);
+        if (endIdx < 0) return false;
+        String block = content.substring(idx, endIdx);
+        if (block.contains(insn)) return false;
+        Matcher m = Pattern.compile("[ \\t]*\\.locals \\d+\\r?\\n").matcher(block);
+        if (!m.find()) return false;
+        String injected = block.substring(0, m.end()) + "    " + insn + "\n" + block.substring(m.end());
+        writeUtf8(file, content.substring(0, idx) + injected + content.substring(endIdx));
+        return true;
     }
 
     public boolean repackAllClasses() {
