@@ -28,6 +28,30 @@ jobs:
         run: |
           javac -source 11 -target 11 -cp "libs/smali.jar:libs/baksmali.jar" -d build/classes src/Main.java
 
+      - name: Merge and deduplicate smali & baksmali jars
+        run: |
+          python3 - <<'EOF'
+          import zipfile
+
+          seen = set()
+          with zipfile.ZipFile("build/libs_merged.jar", "w", zipfile.ZIP_DEFLATED) as out:
+              for jar_path in ("libs/smali.jar", "libs/baksmali.jar"):
+                  with zipfile.ZipFile(jar_path, "r") as src:
+                      for info in src.infolist():
+                          name = info.filename
+                          if name.endswith("/"):
+                              continue
+                          upper = name.upper()
+                          if upper.startswith("META-INF/") and (
+                              upper.endswith(".SF") or upper.endswith(".DSA") or upper.endswith(".RSA")
+                          ):
+                              continue
+                          if name in seen:
+                              continue
+                          seen.add(name)
+                          out.writestr(info, src.read(name))
+          EOF
+
       - name: Convert to classes.dex using Android D8
         run: |
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
@@ -37,8 +61,7 @@ jobs:
             --min-api 26 \
             --output build/dex \
             $(find build/classes -name "*.class") \
-            libs/smali.jar \
-            libs/baksmali.jar
+            build/libs_merged.jar
 
       - name: Package patcher.dex and release zip
         run: |
