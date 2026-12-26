@@ -240,7 +240,6 @@ public class Main {
         }
 
         int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
-        int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
         int threads = Math.min(Math.min(4, cpus), dexFiles.size());
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         List<Future<String>> futures = new ArrayList<>();
