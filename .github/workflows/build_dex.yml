@@ -1,54 +1,62 @@
-name: Build patcher.dex
+name: Build patcher.dex for MT Manager
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
-          distribution: temurin
           java-version: '17'
+          distribution: 'temurin'
 
-      - name: Install Android build-tools 35.0.0
+      - name: Download smali & baksmali fatjars
         run: |
-          ANDROID_SDK_ROOT="$RUNNER_TEMP/android-sdk"
-          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
-          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdtools.zip
-          unzip -q /tmp/cmdtools.zip -d "$ANDROID_SDK_ROOT/cmdline-tools"
-          mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
-          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null
-          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" "build-tools;35.0.0"
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p libs build/classes build/dex
+          curl -fL -o libs/smali.jar https://repo1.maven.org/maven2/org/smali/smali/2.5.2/smali-2.5.2-fat.jar
+          curl -fL -o libs/baksmali.jar https://repo1.maven.org/maven2/org/smali/baksmali/2.5.2/baksmali-2.5.2-fat.jar
 
-      - name: Compile Main.java into patcher.dex
+      - name: Compile Main.java
         run: |
-          rm -rf build release_pkg
-          mkdir -p build/classes build/dex release_pkg
-          javac -source 17 -target 17 \
-            -cp "libs/smali.jar:libs/baksmali.jar" \
-            -d build/classes src/Main.java
+          javac -source 11 -target 11 -cp "libs/smali.jar:libs/baksmali.jar" -d build/classes src/Main.java
 
-          jar cf build/main.jar -C build/classes .
-
-          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
-          "$D8" --min-api 26 \
+      - name: Convert to classes.dex using Android D8
+        run: |
+          D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
+          echo "Using d8: $D8_JAR"
+          java -Xmx2g -cp "$D8_JAR" com.android.tools.r8.D8 \
+            --release \
+            --min-api 26 \
             --output build/dex \
-            build/main.jar
+            $(find build/classes -name "*.class") \
+            libs/smali.jar \
+            libs/baksmali.jar
 
-          (cd build/dex && zip -0 ../patcher.dex classes*.dex)
-          cp build/patcher.dex release_pkg/patcher.dex
-          cp release/run.sh release_pkg/run.sh 2>/dev/null || true
-          cp -r assets/fps release_pkg/assets_fps 2>/dev/null || true
+      - name: Package patcher.dex and release zip
+        run: |
+          mkdir -p dist
+          cd build/dex
+          zip -0 -r ../../dist/patcher.dex classes*.dex
+          cd ../..
+          cp run.sh dist/run.sh
+          chmod +x dist/run.sh
+          cat << 'EOF' > dist/instructions.txt
+          1. Extraia patcher.dex e run.sh para a mesma pasta (ex: /sdcard/DSV_MOD ou /data/local/UnpackerDSV_MOD).
+          2. Coloque os arquivos (.jar/.apk e Phone_GamesPropsUtils.smali) na subpasta input/ (ou na mesma pasta).
+          3. No MT Manager, toque em run.sh -> Executar (marque Root se usar /data/local/...).
+          EOF
+          cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt
 
-      - name: Upload artifact
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DSV-Patcher-DEX
-          path: release_pkg/
+          name: DSV_MTManager_Patcher
+          path: DSV_MTManager_Patcher.zip
