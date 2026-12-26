@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: libs
-          key: smali-2.5.2-maven-v1
+          key: smali-2.5.2-maven-v2
 
       - name: Build patcher.dex
         run: |
@@ -31,7 +31,7 @@ jobs:
 
           VER="2.5.2"
           BASE="https://repo1.maven.org/maven2/org/smali"
-          for art in dexlib2 baksmali smali; do
+          for art in dexlib2 util baksmali smali; do
             if [ ! -f "libs/${art}-${VER}.jar" ]; then
               curl -fSL -o "libs/${art}-${VER}.jar" "${BASE}/${art}/${VER}/${art}-${VER}.jar"
             fi
@@ -50,7 +50,7 @@ jobs:
             curl -fSL -o "libs/stringtemplate-3.2.1.jar" "https://repo1.maven.org/maven2/org/antlr/stringtemplate/3.2.1/stringtemplate-3.2.1.jar"
           fi
 
-          CP="libs/dexlib2-${VER}.jar:libs/baksmali-${VER}.jar:libs/smali-${VER}.jar:libs/jcommander-1.78.jar:libs/guava-27.1-android.jar:libs/antlr-runtime-3.5.2.jar:libs/stringtemplate-3.2.1.jar"
+          CP="libs/dexlib2-${VER}.jar:libs/util-${VER}.jar:libs/baksmali-${VER}.jar:libs/smali-${VER}.jar:libs/jcommander-1.78.jar:libs/guava-27.1-android.jar:libs/antlr-runtime-3.5.2.jar:libs/stringtemplate-3.2.1.jar"
 
           javac --release 11 -cp "$CP" -d build/classes src/Main.java
 
@@ -61,6 +61,7 @@ jobs:
             --output build/dex \
             $(find build/classes -name "*.class") \
             libs/dexlib2-${VER}.jar \
+            libs/util-${VER}.jar \
             libs/baksmali-${VER}.jar \
             libs/smali-${VER}.jar \
             libs/jcommander-1.78.jar \
