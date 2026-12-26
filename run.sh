@@ -11,8 +11,25 @@ fi
 WORK_BASE="$SCRIPT_DIR"
 mkdir -p "$WORK_BASE/input" "$WORK_BASE/fps" "$WORK_BASE/output" 2>/dev/null
 
+FPS_TARGET="$WORK_BASE/fps/Phone_GamesPropsUtils.smali"
+if [ ! -f "$FPS_TARGET" ]; then
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -p "$DEX_FILE" "assets/fps/Phone_GamesPropsUtils.smali" > "$FPS_TARGET" 2>/dev/null || rm -f "$FPS_TARGET"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$DEX_FILE" "$FPS_TARGET" <<'EOF' 2>/dev/null || rm -f "$FPS_TARGET"
+import sys, zipfile
+dex_path, out_path = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dex_path) as zf:
+    data = zf.read("assets/fps/Phone_GamesPropsUtils.smali")
+with open(out_path, "wb") as f:
+    f.write(data)
+EOF
+    fi
+fi
+
+# smali.dex vem ANTES de baksmali.dex para evitar conflito em org.jf.dexlib2.AccessFlags
 CP="$DEX_FILE"
-for extra in "$SCRIPT_DIR/baksmali.dex" "$SCRIPT_DIR/smali.dex" "$SCRIPT_DIR/libs/baksmali.jar" "$SCRIPT_DIR/libs/smali.jar"; do
+for extra in "$SCRIPT_DIR/smali.dex" "$SCRIPT_DIR/baksmali.dex" "$SCRIPT_DIR/libs/smali.jar" "$SCRIPT_DIR/libs/baksmali.jar"; do
     if [ -f "$extra" ]; then
         CP="$CP:$extra"
     fi
