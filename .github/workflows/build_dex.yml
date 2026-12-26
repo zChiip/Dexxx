@@ -43,14 +43,21 @@ jobs:
       - name: Package patcher.dex and release zip
         run: |
           mkdir -p dist
+          if [ -d "assets" ]; then
+            cp -r assets build/dex/
+          fi
           cd build/dex
-          zip -0 -r ../../dist/patcher.dex classes*.dex
+          if [ -d "assets" ]; then
+            zip -0 -r ../../dist/patcher.dex classes*.dex assets/
+          else
+            zip -0 -r ../../dist/patcher.dex classes*.dex
+          fi
           cd ../..
           cp run.sh dist/run.sh
           chmod +x dist/run.sh
           cat << 'EOF' > dist/instructions.txt
           1. Extraia patcher.dex e run.sh para a mesma pasta (ex: /sdcard/DSV_MOD ou /data/local/UnpackerDSV_MOD).
-          2. Coloque os arquivos (.jar/.apk e Phone_GamesPropsUtils.smali) na subpasta input/ (ou na mesma pasta).
+          2. Coloque os arquivos (.jar/.apk) na subpasta input/ (ou na mesma pasta). O Phone_GamesPropsUtils.smali ja esta embutido dentro do patcher.dex.
           3. No MT Manager, toque em run.sh -> Executar (marque Root se usar /data/local/...).
           EOF
           cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt
