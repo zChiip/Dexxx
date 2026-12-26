@@ -29,6 +29,7 @@ public class Main {
 
     private final List<Map<String, String>> patchedFiles = Collections.synchronizedList(new ArrayList<>());
     private final List<Map<String, String>> skippedFiles = Collections.synchronizedList(new ArrayList<>());
+    private final Map<String, Set<String>> dirtyDexByJar = new ConcurrentHashMap<>();
 
     public Main(String mode, int androidVersion, Path baseDir) {
         this.mode = mode;
@@ -239,11 +240,114 @@ public class Main {
             return true;
         }
 
-        int threads = Math.min(2, dexFiles.size());
+
+    private void markDirtySmaliDir(Path smaliDir) {
+        if (smaliDir == null) return;
+        Path parent = smaliDir.getParent();
+        if (parent == null) return;
+        String jarKey = parent.getFileName().toString();
+        String dirName = smaliDir.getFileName().toString();
+        dirtyDexByJar.computeIfAbsent(jarKey, k -> ConcurrentHashMap.newKeySet()).add(dirName);
+    }
+
+    private void markDirtyForFile(Path smaliFile) {
+        if (smaliFile == null) return;
+        Path cur = smaliFile;
+        while (cur != null && cur.getParent() != null) {
+            String name = cur.getFileName().toString();
+            if (name.startsWith("smali_classes")) {
+                markDirtySmaliDir(cur);
+                return;
+            }
+            cur = cur.getParent();
+        }
+    }
+
+    private Set<String> getTargetDescriptorsForJar(String jarFile) {
+        Set<String> targets = new HashSet<>();
+        if ("fcm_fix".equals(mode)) {
+            if ("miui-services.jar".equals(jarFile)) {
+                targets.add("Lcom/android/server/am/BroadcastQueueModernStubImpl;");
+                targets.add("Lcom/android/server/am/ProcessManagerService;");
+                targets.add("Lcom/miui/server/process/ProcessSceneCleaner;");
+                targets.add("Lcom/miui/server/greeze/PolicyManagerConfig;");
+            } else if ("PowerKeeper.apk".equals(jarFile)) {
+                targets.add("Lmiui/powerkeeper/GmsObserver;");
+                targets.add("Lcom/miui/powerkeeper/net/NetdExecutor;");
+                targets.add("Lcom/miui/powerkeeper/sleep/PhoneSleepModeController;");
+                targets.add("Lcom/miui/powerkeeper/sleep/PadSleepModeController;");
+            }
+        } else if ("oneplus_clock".equals(mode) && "MiuiSystemUI.apk".equals(jarFile)) {
+            targets.add("Lcom/android/systemui/statusbar/views/MiuiClock;");
+        } else if ("devicelevel".equals(mode) && "MiuiBooster.jar".equals(jarFile)) {
+            targets.add("Lcom/miui/performance/DeviceLevelUtils;");
+        } else if ("sysfix".equals(mode) && "services.jar".equals(jarFile)) {
+            targets.add("Lcom/android/server/wm/ActivityTaskManagerService$LocalService;");
+        } else if ("fpsprops".equals(mode) && "framework.jar".equals(jarFile)) {
+            targets.add("Landroid/app/ActivityThread;");
+        }
+        return targets;
+    }
+
+    private boolean dexContainsAnyDescriptor(Path dexFile, Set<String> descriptors) {
+        if (descriptors == null || descriptors.isEmpty()) return true;
+        try {
+            byte[] data = Files.readAllBytes(dexFile);
+            if (data.length < 112) return true;
+            int stringIdsSize = readIntLE(data, 56);
+            int stringIdsOff = readIntLE(data, 60);
+            if (stringIdsSize <= 0 || stringIdsOff <= 0 || stringIdsOff + stringIdsSize * 4L > data.length) {
+                return true;
+            }
+            for (int i = 0; i < stringIdsSize; i++) {
+                int strDataOff = readIntLE(data, stringIdsOff + i * 4);
+                if (strDataOff <= 0 || strDataOff >= data.length) continue;
+                int p = countUleb128Bytes(data, strDataOff);
+                int end = strDataOff + p;
+                while (end < data.length && data[end] != 0) end++;
+                String s = new String(data, strDataOff + p, end - (strDataOff + p), StandardCharsets.UTF_8);
+                if (descriptors.contains(s)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private static int readIntLE(byte[] b, int off) {
+        return (b[off] & 0xFF)
+            | ((b[off + 1] & 0xFF) << 8)
+            | ((b[off + 2] & 0xFF) << 16)
+            | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static int countUleb128Bytes(byte[] b, int off) {
+        int count = 0;
+        while (off < b.length) {
+            count++;
+            if ((b[off++] & 0x80) == 0) break;
+        }
+        return count;
+    }
+
+        Set<String> targetDescriptors = getTargetDescriptorsForJar(jarName);
+        List<Path> dexToUnpack = new ArrayList<>();
+        for (Path dexFile : dexFiles) {
+            String fileName = dexFile.getFileName().toString();
+            if ("classes.dex".equals(fileName) || targetDescriptors.isEmpty() || dexContainsAnyDescriptor(dexFile, targetDescriptors)) {
+                dexToUnpack.add(dexFile);
+            } else {
+                System.out.println("  " + tagErr("SKIP") + " " + fileName + " (sem classes alvo para " + mode + ")");
+            }
+        }
+
+        int threads = Math.min(3, Math.max(1, dexToUnpack.size()));
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         List<Future<String>> futures = new ArrayList<>();
 
-        for (Path dexFile : dexFiles) {
+        for (Path dexFile : dexToUnpack) {
             futures.add(pool.submit(() -> {
                 String fileName = dexFile.getFileName().toString();
                 String dexName = fileName.substring(0, fileName.lastIndexOf('.'));
@@ -307,6 +411,11 @@ public class Main {
             t.printStackTrace();
             return false;
         }
+    }
+
+    private void recordPatch(Path smaliFile, String label, String detail) {
+        markDirtyForFile(smaliFile);
+        recordPatch(label, detail);
     }
 
     private void recordPatch(String label, String detail) {
@@ -386,7 +495,7 @@ public class Main {
             m.appendTail(sb);
             if (count > 0) {
                 writeUtf8(tgt, sb.toString());
-                recordPatch(tgt.getFileName().toString(), "initDeviceLevel()V substituido (" + count + " ocorrencia(s))");
+                recordPatch(tgt, tgt.getFileName().toString(), "initDeviceLevel()V substituido (" + count + " ocorrencia(s))");
             } else {
                 recordSkip(tgt.getFileName().toString(), "metodo initDeviceLevel()V nao encontrado");
             }
@@ -485,7 +594,7 @@ public class Main {
 
             if (modified) {
                 writeUtf8(tgt, content);
-                recordPatch(tgt.getFileName().toString(), String.join(", ", details));
+                recordPatch(tgt, tgt.getFileName().toString(), String.join(", ", details));
             } else {
                 recordSkip(tgt.getFileName().toString(), "blocos alvo nao encontrados em MiuiClock.smali");
             }
@@ -556,6 +665,7 @@ public class Main {
         );
         writeUtf8(destSmali, content);
         recordPatch(
+            destSmali,
             "GamesPropsUtils.smali",
             "importado de " + srcSmali.getFileName() + " para " + targetSmaliRoot.getFileName() + "/com/android/internal/util/bg/"
         );
@@ -611,7 +721,7 @@ public class Main {
 
             if (changed > 0) {
                 writeUtf8(at, String.join("", out));
-                recordPatch(at.getFileName().toString(), "GamesPropsUtils.setProps injetado (" + changed + " ocorrencia(s))");
+                recordPatch(at, at.getFileName().toString(), "GamesPropsUtils.setProps injetado (" + changed + " ocorrencia(s))");
             } else {
                 recordSkip(at.getFileName().toString(), "sequencia createAppContext + move-result-object nao encontrada");
             }
@@ -684,7 +794,7 @@ public class Main {
 
             if (changed > 0) {
                 writeUtf8(tgt, String.join("", out));
-                recordPatch(tgt.getFileName().toString(), "isBuildConsistent ajustado (" + changed + " ocorrencia(s))");
+                recordPatch(tgt, tgt.getFileName().toString(), "isBuildConsistent ajustado (" + changed + " ocorrencia(s))");
             } else {
                 recordSkip(tgt.getFileName().toString(), "padrao isBuildConsistent nao alterado");
             }
@@ -1215,7 +1325,7 @@ public class Main {
                         m.appendTail(sb);
                         if (count > 0) {
                             writeUtf8(tgt, sb.toString());
-                            recordPatch(clsName, count + " x IS_INTERNATIONAL_BUILD -> true");
+                            recordPatch(tgt, clsName, count + " x IS_INTERNATIONAL_BUILD -> true");
                         } else {
                             recordSkip(clsName, "IS_INTERNATIONAL_BUILD nao encontrado");
                         }
@@ -1268,7 +1378,7 @@ public class Main {
 
                     if (changes > 0) {
                         writeUtf8(tgt, updated);
-                        recordPatch("PolicyManagerConfig.smali", "isCnModel/setCnModel ajustados (" + changes + ")");
+                        recordPatch(tgt, "PolicyManagerConfig.smali", "isCnModel/setCnModel ajustados (" + changes + ")");
                     } else {
                         recordSkip("PolicyManagerConfig.smali", "metodos isCnModel/setCnModel nao encontrados");
                     }
@@ -1283,23 +1393,33 @@ public class Main {
             return;
         }
 
-        for (Path tgt : findFilesByName(pkDir, "GmsObserver.smali")) {
-            String sig = ".method private onGoogleReachabilityChanged(Z)V";
-            if (injectAfterLocalsSimple(tgt, sig, "const/4 p1, 0x1")) {
-                recordPatch("GmsObserver.smali", "onGoogleReachabilityChanged -> true");
-            } else {
-                recordSkip("GmsObserver.smali", "metodo nao encontrado ou ja aplicado");
+        List<Path> gmsTargets = findFilesByName(pkDir, "GmsObserver.smali");
+        if (gmsTargets.isEmpty()) {
+            recordSkip("GmsObserver.smali", "nao encontrado em PowerKeeper.apk");
+        } else {
+            for (Path tgt : gmsTargets) {
+                String sig = ".method private onGoogleReachabilityChanged(Z)V";
+                if (injectAfterLocalsSimple(tgt, sig, "const/4 p1, 0x1")) {
+                    recordPatch(tgt, "GmsObserver.smali", "onGoogleReachabilityChanged -> true");
+                } else {
+                    recordSkip("GmsObserver.smali", "metodo nao encontrado ou ja aplicado");
+                }
             }
         }
 
-        for (Path tgt : findFilesByName(pkDir, "NetdExecutor.smali")) {
-            int c = 0;
-            if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized enableFirewallStandbyChain()V", "return-void")) c++;
-            if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized setGmsDnsBlockerState(IZ)V", "return-void")) c++;
-            if (c > 0) {
-                recordPatch("NetdExecutor.smali", c + " bloqueio(s) de rede neutralizado(s)");
-            } else {
-                recordSkip("NetdExecutor.smali", "metodos nao encontrados ou ja aplicados");
+        List<Path> netdTargets = findFilesByName(pkDir, "NetdExecutor.smali");
+        if (netdTargets.isEmpty()) {
+            recordSkip("NetdExecutor.smali", "nao encontrado em PowerKeeper.apk");
+        } else {
+            for (Path tgt : netdTargets) {
+                int c = 0;
+                if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized enableFirewallStandbyChain()V", "return-void")) c++;
+                if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized setGmsDnsBlockerState(IZ)V", "return-void")) c++;
+                if (c > 0) {
+                    recordPatch(tgt, "NetdExecutor.smali", c + " bloqueio(s) de rede neutralizado(s)");
+                } else {
+                    recordSkip("NetdExecutor.smali", "metodos nao encontrados ou ja aplicados");
+                }
             }
         }
 
@@ -1323,7 +1443,7 @@ public class Main {
                             if (!patchedBody.equals(body)) {
                                 String updated = content.substring(0, m.start(2)) + patchedBody + content.substring(m.end(2));
                                 writeUtf8(tgt, updated);
-                                recordPatch(clsName, "applySleepConfig wifi/data keepalive");
+                                recordPatch(tgt, clsName, "applySleepConfig wifi/data keepalive");
                             } else {
                                 recordSkip(clsName, "sem chamadas wifi/data em applySleepConfig");
                             }
@@ -1399,18 +1519,49 @@ public class Main {
             List<Path> smaliDirs = listSmaliDirs(dir);
             if (smaliDirs.isEmpty()) continue;
 
-            System.out.println("\n  Recompilando DEX de " + jarName + "...");
-            boolean hasError = false;
+            Set<String> dirty = dirtyDexByJar.getOrDefault(entry.getValue(), Collections.emptySet());
+            List<Path> dirtyDirs = new ArrayList<>();
             for (Path smaliDir : smaliDirs) {
-                String outName = smaliDir.getFileName().toString().replaceFirst("^smali_", "") + ".dex";
-                Path outDex = smaliDir.getParent().resolve(outName);
-                boolean ok = runSmali(smaliDir, outDex);
-                if (ok) {
-                    deleteRecursively(smaliDir);
+                if (dirty.contains(smaliDir.getFileName().toString())) {
+                    dirtyDirs.add(smaliDir);
                 } else {
+                    deleteRecursively(smaliDir);
+                }
+            }
+            if (dirtyDirs.isEmpty()) {
+                System.out.println("  " + tagOk("OK") + " " + jarName + ": sem classes alteradas (recompilacao DEX ignorada)");
+                continue;
+            }
+            System.out.println("\n  Recompilando DEX alterados de " + jarName + " (" + dirtyDirs.size() + ")...");
+            boolean hasError = false;
+            int poolSize = Math.min(3, dirtyDirs.size());
+            ExecutorService pool = Executors.newFixedThreadPool(poolSize);
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (Path smaliDir : dirtyDirs) {
+                futures.add(pool.submit(() -> {
+                    String outName = smaliDir.getFileName().toString().replaceFirst("^smali_", "") + ".dex";
+                    Path outDex = smaliDir.getParent().resolve(outName);
+                    boolean ok = runSmali(smaliDir, outDex);
+                    if (ok) {
+                        deleteRecursively(smaliDir);
+                        System.out.println("    " + tagOk("OK") + " " + jarName + ": " + outName + " compilado");
+                        return true;
+                    } else {
+                        System.out.println("    " + tagErr("ERRO") + " " + jarName + ": erro em " + smaliDir.getFileName());
+                        return false;
+                    }
+                }));
+            }
+            pool.shutdown();
+            for (Future<Boolean> f : futures) {
+                try {
+                    if (!f.get()) {
+                        hasError = true;
+                        allOk = false;
+                    }
+                } catch (Exception e) {
                     hasError = true;
                     allOk = false;
-                    System.out.println("    " + tagErr("ERRO") + " " + jarName + ": erro em " + smaliDir.getFileName());
                 }
             }
             if (!hasError) {
