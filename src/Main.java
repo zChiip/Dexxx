@@ -3,6 +3,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.regex.*;
 import java.util.zip.*;
 
@@ -234,18 +235,33 @@ public class Main {
             return;
         }
 
-        for (Path dexFile : dexFiles) {
-            String fileName = dexFile.getFileName().toString();
-            String dexName = fileName.substring(0, fileName.lastIndexOf('.'));
-            Path smaliDir = jarDir.resolve("smali_" + dexName);
-            deleteRecursively(smaliDir);
-            Files.createDirectories(smaliDir);
+        int threads = Math.min(2, dexFiles.size());
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Future<String>> futures = new ArrayList<>();
 
-            boolean ok = runBaksmali(dexFile, smaliDir);
-            if (ok) {
-                System.out.println("  " + tagOk("OK") + " " + fileName + " -> " + smaliDir.getFileName());
-            } else {
-                System.out.println("  " + tagErr("ERRO") + " Falha no baksmali em " + fileName);
+        for (Path dexFile : dexFiles) {
+            futures.add(pool.submit(() -> {
+                String fileName = dexFile.getFileName().toString();
+                String dexName = fileName.substring(0, fileName.lastIndexOf('.'));
+                Path smaliDir = jarDir.resolve("smali_" + dexName);
+                deleteRecursively(smaliDir);
+                Files.createDirectories(smaliDir);
+
+                boolean ok = runBaksmali(dexFile, smaliDir);
+                if (ok) {
+                    return "  " + tagOk("OK") + " " + fileName + " -> " + smaliDir.getFileName();
+                } else {
+                    return "  " + tagErr("ERRO") + " Falha no baksmali em " + fileName;
+                }
+            }));
+        }
+
+        pool.shutdown();
+        for (Future<String> f : futures) {
+            try {
+                System.out.println(f.get());
+            } catch (Exception e) {
+                System.out.println("  " + tagErr("ERRO") + " Excecao na decompilacao paralela: " + e.getMessage());
             }
         }
     }
@@ -1188,7 +1204,8 @@ public class Main {
         System.out.println("Relatorio salvo em: " + reportPath);
     }
 
-    public void repackAllClasses() {
+    public boolean repackAllClasses() {
+        boolean allOk = true;
         System.out.println("\nRecompilando classes DEX (Android " + androidVersion + ")");
         for (Map.Entry<String, String> entry : unpackDirs.entrySet()) {
             String jarName = entry.getKey();
@@ -1208,6 +1225,7 @@ public class Main {
                     deleteRecursively(smaliDir);
                 } else {
                     hasError = true;
+                    allOk = false;
                     System.out.println("    " + tagErr("ERRO") + " " + jarName + ": erro em " + smaliDir.getFileName());
                 }
             }
@@ -1215,6 +1233,7 @@ public class Main {
                 System.out.println("    " + tagOk("OK") + " " + jarName + ": classes compiladas");
             }
         }
+        return allOk;
     }
 
     public void repackAllJarFiles() throws IOException {
@@ -1434,9 +1453,12 @@ public class Main {
                     app.unpackJar(jar);
                 }
                 app.applySelectedPatch();
-                app.repackAllClasses();
-                app.repackAllJarFiles();
-                System.out.println("\n" + tagOk("OK") + " Concluido! Arquivos finais em: " + app.outputDir);
+                if (app.repackAllClasses()) {
+                    app.repackAllJarFiles();
+                    System.out.println("\n" + tagOk("OK") + " Concluido! Arquivos finais em: " + app.outputDir);
+                } else {
+                    System.out.println("\n" + tagErr("ERRO") + " Empacotamento cancelado devido a falha na compilacao smali.");
+                }
             }
         } catch (Exception e) {
             System.out.println(tagErr("ERRO") + " Excecao fatal: " + e.getMessage());
