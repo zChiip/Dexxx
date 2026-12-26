@@ -21,51 +21,57 @@ jobs:
         uses: actions/cache@v4
         with:
           path: libs
-          key: smali-2.5.2-writer-v10
+          key: smali-2.5.2-maven-v1
 
       - name: Build patcher.dex
         run: |
           set -euo pipefail
-          mkdir -p libs build/merged/smali build/merged/baksmali build/merged/out build/classes build/dex dist
+          rm -rf build dist
+          mkdir -p libs build/classes build/dex dist
+
           VER="2.5.2"
-          if [ ! -f libs/smali.jar ]; then
-            curl -fSL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
+          BASE="https://repo1.maven.org/maven2/org/smali"
+          for art in dexlib2 baksmali smali; do
+            if [ ! -f "libs/${art}-${VER}.jar" ]; then
+              curl -fSL -o "libs/${art}-${VER}.jar" "${BASE}/${art}/${VER}/${art}-${VER}.jar"
+            fi
+          done
+
+          if [ ! -f "libs/jcommander-1.78.jar" ]; then
+            curl -fSL -o "libs/jcommander-1.78.jar" "https://repo1.maven.org/maven2/com/beust/jcommander/1.78/jcommander-1.78.jar"
           fi
-          if [ ! -f libs/baksmali.jar ]; then
-            curl -fSL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
+          if [ ! -f "libs/guava-27.1-android.jar" ]; then
+            curl -fSL -o "libs/guava-27.1-android.jar" "https://repo1.maven.org/maven2/com/google/guava/guava/27.1-android/guava-27.1-android.jar"
           fi
-          unzip -t libs/smali.jar >/dev/null
-          unzip -t libs/baksmali.jar >/dev/null
+          if [ ! -f "libs/antlr-runtime-3.5.2.jar" ]; then
+            curl -fSL -o "libs/antlr-runtime-3.5.2.jar" "https://repo1.maven.org/maven2/org/antlr/antlr-runtime/3.5.2/antlr-runtime-3.5.2.jar"
+          fi
+          if [ ! -f "libs/stringtemplate-3.2.1.jar" ]; then
+            curl -fSL -o "libs/stringtemplate-3.2.1.jar" "https://repo1.maven.org/maven2/org/antlr/stringtemplate/3.2.1/stringtemplate-3.2.1.jar"
+          fi
 
-          rm -rf build/merged/smali build/merged/baksmali build/merged/out build/classes build/dex
-          mkdir -p build/merged/smali build/merged/baksmali build/merged/out build/classes build/dex dist
-          unzip -q libs/smali.jar -d build/merged/smali
-          unzip -q libs/baksmali.jar -d build/merged/baksmali
+          CP="libs/dexlib2-${VER}.jar:libs/baksmali-${VER}.jar:libs/smali-${VER}.jar:libs/jcommander-1.78.jar:libs/guava-27.1-android.jar:libs/antlr-runtime-3.5.2.jar:libs/stringtemplate-3.2.1.jar"
 
-          rm -rf build/merged/smali/META-INF/*.SF build/merged/smali/META-INF/*.DSA build/merged/smali/META-INF/*.RSA
-          rm -rf build/merged/baksmali/META-INF/*.SF build/merged/baksmali/META-INF/*.DSA build/merged/baksmali/META-INF/*.RSA
-
-          # Remove conflicting Guava from smali, keep smali's dexlib2 (which includes writer/builder/DexBuilder)
-          rm -rf build/merged/smali/com/google/common
-          rm -rf build/merged/baksmali/org/jf/dexlib2
-          rm -rf build/merged/baksmali/org/jf/util
-
-          cp -r build/merged/baksmali/. build/merged/out/
-          cp -r build/merged/smali/. build/merged/out/
-          jar --create --file build/merged/smali-baksmali-merged.jar -C build/merged/out .
-
-          # Verify DexBuilder and AccessFlags exist in merged jar before compiling
-          unzip -l build/merged/smali-baksmali-merged.jar | grep "org/jf/dexlib2/writer/builder/DexBuilder.class"
-          unzip -l build/merged/smali-baksmali-merged.jar | grep "org/jf/dexlib2/AccessFlags.class"
-
-          javac --release 11 -cp build/merged/smali-baksmali-merged.jar -d build/classes src/Main.java
+          javac --release 11 -cp "$CP" -d build/classes src/Main.java
 
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
-          java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 --output build/dex $(find build/classes -name "*.class") build/merged/smali-baksmali-merged.jar
+          java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 \
+            --release \
+            --min-api 26 \
+            --output build/dex \
+            $(find build/classes -name "*.class") \
+            libs/dexlib2-${VER}.jar \
+            libs/baksmali-${VER}.jar \
+            libs/smali-${VER}.jar \
+            libs/jcommander-1.78.jar \
+            libs/guava-27.1-android.jar \
+            libs/antlr-runtime-3.5.2.jar \
+            libs/stringtemplate-3.2.1.jar
 
           if [ -d assets ]; then
             cp -r assets build/dex/
           fi
+
           (
             cd build/dex
             if [ -d assets ]; then
@@ -74,11 +80,13 @@ jobs:
               zip -0 -r ../../dist/patcher.dex classes*.dex
             fi
           )
+
           cp run.sh dist/run.sh
           chmod +x dist/run.sh
-          echo "1. Extraia patcher.dex e run.sh na mesma pasta." > dist/instructions.txt
-          echo "2. Coloque os arquivos em input/." >> dist/instructions.txt
-          echo "3. Execute run.sh no MT Manager." >> dist/instructions.txt
+          printf '%s\n' \
+            "1. Extraia patcher.dex e run.sh na mesma pasta." \
+            "2. Coloque os arquivos em input/." \
+            "3. Execute run.sh no MT Manager." > dist/instructions.txt
           (cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt)
 
       - name: Upload artifact
