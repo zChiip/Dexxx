@@ -1,9 +1,47 @@
-name: Build patcher.dex for MT Manager
+# Verify YAML syntax of build_dex-v3.yml and check line 54
+with open("build_dex-v3.yml", "r", encoding="utf-8") as f:
+    content = f.read()
+
+lines = content.splitlines()
+for idx, ln in enumerate(lines, 1):
+    if 48 <= idx <= 62:
+        print(f"{idx}: {repr(ln)}")
+
+# Notice in the earlier output of build_dex-v3.yml:
+# python3 - << 'PYEOF'
+# ...
+# PYEOF
+# Let's check for any syntax issues using a minimal YAML parser in Python
+def check_yaml_basic(text):
+    errors = []
+    in_block = False
+    block_indent = 0
+    for i, line in enumerate(text.splitlines(), 1):
+        if "\t" in line:
+            errors.append(f"Line {i}: contains tab character")
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if in_block:
+            if stripped == "":
+                continue
+            if indent <= block_indent:
+                in_block = False
+        if not in_block and (stripped.endswith("|") or stripped.endswith(">") or stripped.endswith("|-") or stripped.endswith(">-")):
+            in_block = True
+            block_indent = indent
+    return errors
+
+print("Basic checks:", check_yaml_basic(content))
+
+# Rewrite build_dex.yml cleanly and explicitly check line 54
+fixed_yml = """name: Build patcher.dex for MT Manager
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
 
 jobs:
   build:
@@ -15,10 +53,10 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
-          distribution: 'temurin'
+          java-version: "17"
+          distribution: "temurin"
 
-      - name: Cache Maven & smali/baksmali libs
+      - name: Cache Maven and smali libs
         uses: actions/cache@v4
         with:
           path: |
@@ -26,7 +64,7 @@ jobs:
             libs
           key: smali-unified-2.5.2-v1
 
-      - name: Fetch unified smali/baksmali libs
+      - name: Fetch smali and baksmali libs
         run: |
           mkdir -p libs build/merged/smali build/merged/baksmali build/classes build/dex dist
           VER="2.5.2"
@@ -40,17 +78,14 @@ jobs:
           unzip -t libs/smali.jar >/dev/null
           unzip -t libs/baksmali.jar >/dev/null
 
-      - name: Deduplicate smali + baksmali into a single jar
+      - name: Deduplicate smali and baksmali into one jar
         run: |
           rm -rf build/merged build/classes build/dex
           mkdir -p build/merged/smali build/merged/baksmali build/classes build/dex dist
-
           unzip -q libs/smali.jar -d build/merged/smali
           unzip -q libs/baksmali.jar -d build/merged/baksmali
-
           rm -rf build/merged/smali/META-INF/*.SF build/merged/smali/META-INF/*.DSA build/merged/smali/META-INF/*.RSA build/merged/baksmali/META-INF
-
-          python3 - << 'PYEOF'
+          python3 -c '
 import os, shutil
 src_root = "build/merged/baksmali"
 dst_root = "build/merged/smali"
@@ -63,21 +98,20 @@ for root, dirs, files in os.walk(src_root):
         dst_p = os.path.join(dst_dir, fn)
         if not os.path.exists(dst_p):
             shutil.copy2(src_p, dst_p)
-PYEOF
-
+'
           jar --create --file build/merged/smali-baksmali-merged.jar -C build/merged/smali .
 
       - name: Compile Main.java
         run: |
           javac -source 11 -target 11 -cp "build/merged/smali-baksmali-merged.jar" -d build/classes src/Main.java
 
-      - name: Build single-DEX-set patcher.dex via D8
+      - name: Build patcher.dex via D8
         run: |
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           echo "Using d8: $D8_JAR"
           java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 --output build/dex $(find build/classes -name "*.class") build/merged/smali-baksmali-merged.jar
 
-      - name: Package single patcher.dex and release zip
+      - name: Package patcher.dex and zip
         run: |
           if [ -d "assets" ]; then
             cp -r assets build/dex/
@@ -89,11 +123,9 @@ PYEOF
             zip -0 -r ../../dist/patcher.dex classes*.dex
           fi
           cd ../..
-
           cp run.sh dist/run.sh
           chmod +x dist/run.sh
-          printf '%s
-'             '1. Extraia patcher.dex e run.sh para a mesma pasta (nao ha baksmali.dex/smali.dex).'             '2. Coloque os arquivos (.jar/.apk) na subpasta input/ (ou na mesma pasta).'             '3. No MT Manager, toque em run.sh -> Executar.' > dist/instructions.txt
+          printf "%s\n" "1. Extraia patcher.dex e run.sh para a mesma pasta." "2. Coloque os arquivos em input/." "3. Execute run.sh no MT Manager." > dist/instructions.txt
           (cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt)
 
       - name: Upload Artifact
@@ -101,3 +133,9 @@ PYEOF
         with:
           name: DSV_MTManager_Patcher
           path: DSV_MTManager_Patcher.zip
+"""
+
+print("Fixed checks:", check_yaml_basic(fixed_yml))
+with open("build_dex-v4.yml", "w", encoding="utf-8") as f:
+    f.write(fixed_yml)
+print("Saved build_dex-v4.yml")
