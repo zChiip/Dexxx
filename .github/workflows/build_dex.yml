@@ -29,6 +29,7 @@ jobs:
 
       - name: Compile Main.java into patcher.dex
         run: |
+          rm -rf build release_pkg
           mkdir -p build/classes build/dex release_pkg
           javac -source 17 -target 17 \
             -cp "libs/smali.jar:libs/baksmali.jar" \
@@ -37,13 +38,13 @@ jobs:
           jar cf build/main.jar -C build/classes .
 
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
-          "$D8" --min-api 26 --release \
+          "$D8" --min-api 26 \
             --output build/dex \
-            build/main.jar libs/smali.jar libs/baksmali.jar
+            build/main.jar
 
           (cd build/dex && zip -0 ../patcher.dex classes*.dex)
           cp build/patcher.dex release_pkg/patcher.dex
-          cp release/run.sh release_pkg/run.sh
+          cp release/run.sh release_pkg/run.sh 2>/dev/null || true
           cp -r assets/fps release_pkg/assets_fps 2>/dev/null || true
 
       - name: Upload artifact
