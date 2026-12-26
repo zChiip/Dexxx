@@ -26,18 +26,16 @@ jobs:
             libs
           key: smali-unified-2.5.2-v1
 
-      - name: Fetch unified smali/baksmali libs (single dexlib2/guava line)
+      - name: Fetch unified smali/baksmali libs
         run: |
           mkdir -p libs build/merged/smali build/merged/baksmali build/classes build/dex dist
           VER="2.5.2"
           BASE="https://repo1.maven.org/maven2/org/smali"
           if [ ! -f "libs/smali.jar" ]; then
-            curl -fL -o libs/smali.jar "${BASE}/smali/${VER}/smali-${VER}-fat.jar" || \
-            curl -fL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
+            curl -fL -o libs/smali.jar "${BASE}/smali/${VER}/smali-${VER}-fat.jar" || curl -fL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
           fi
           if [ ! -f "libs/baksmali.jar" ]; then
-            curl -fL -o libs/baksmali.jar "${BASE}/baksmali/${VER}/baksmali-${VER}-fat.jar" || \
-            curl -fL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
+            curl -fL -o libs/baksmali.jar "${BASE}/baksmali/${VER}/baksmali-${VER}-fat.jar" || curl -fL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
           fi
           unzip -t libs/smali.jar >/dev/null
           unzip -t libs/baksmali.jar >/dev/null
@@ -50,12 +48,9 @@ jobs:
           unzip -q libs/smali.jar -d build/merged/smali
           unzip -q libs/baksmali.jar -d build/merged/baksmali
 
-          rm -rf build/merged/smali/META-INF/*.SF \
-                 build/merged/smali/META-INF/*.DSA \
-                 build/merged/smali/META-INF/*.RSA \
-                 build/merged/baksmali/META-INF
+          rm -rf build/merged/smali/META-INF/*.SF build/merged/smali/META-INF/*.DSA build/merged/smali/META-INF/*.RSA build/merged/baksmali/META-INF
 
-          python3 - <<'EOF'
+          python3 - << 'PYEOF'
 import os, shutil
 src_root = "build/merged/baksmali"
 dst_root = "build/merged/smali"
@@ -68,7 +63,7 @@ for root, dirs, files in os.walk(src_root):
         dst_p = os.path.join(dst_dir, fn)
         if not os.path.exists(dst_p):
             shutil.copy2(src_p, dst_p)
-EOF
+PYEOF
 
           jar --create --file build/merged/smali-baksmali-merged.jar -C build/merged/smali .
 
@@ -80,13 +75,9 @@ EOF
         run: |
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           echo "Using d8: $D8_JAR"
+          java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 --output build/dex $(find build/classes -name "*.class") build/merged/smali-baksmali-merged.jar
 
-          java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 \
-            --release --min-api 26 --output build/dex \
-            $(find build/classes -name "*.class") \
-            build/merged/smali-baksmali-merged.jar
-
-      - name: Package single patcher.dex and release zip (no baksmali.dex/smali.dex)
+      - name: Package single patcher.dex and release zip
         run: |
           if [ -d "assets" ]; then
             cp -r assets build/dex/
@@ -101,12 +92,9 @@ EOF
 
           cp run.sh dist/run.sh
           chmod +x dist/run.sh
-          cat << 'EOF' > dist/instructions.txt
-          1. Extraia patcher.dex e run.sh para a mesma pasta (nao ha baksmali.dex/smali.dex).
-          2. Coloque os arquivos (.jar/.apk) na subpasta input/ (ou na mesma pasta).
-          3. No MT Manager, toque em run.sh -> Executar.
-          EOF
-          cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt
+          printf '%s
+'             '1. Extraia patcher.dex e run.sh para a mesma pasta (nao ha baksmali.dex/smali.dex).'             '2. Coloque os arquivos (.jar/.apk) na subpasta input/ (ou na mesma pasta).'             '3. No MT Manager, toque em run.sh -> Executar.' > dist/instructions.txt
+          (cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt)
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
