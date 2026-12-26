@@ -58,6 +58,10 @@ public class Main {
                 this.reportName = "oneplus_clock_report.json";
                 this.targetJars = Collections.singletonList("MiuiSystemUI.apk");
                 break;
+            case "fcm_fix":
+                this.reportName = "fcm_delay_fix_report.json";
+                this.targetJars = Arrays.asList("miui-services.jar", "PowerKeeper.apk");
+                break;
             default:
                 this.reportName = "dsv_a16_report.json";
                 this.targetJars = Arrays.asList("framework.jar", "services.jar", "miui-services.jar");
@@ -69,6 +73,7 @@ public class Main {
         unpackDirs.put("miui-services.jar", "miui_services_unpacked");
         unpackDirs.put("MiuiBooster.jar", "miui_booster_unpacked");
         unpackDirs.put("MiuiSystemUI.apk", "miui_systemui_unpacked");
+        unpackDirs.put("PowerKeeper.apk", "powerkeeper_unpacked");
     }
 
     private static int parseEnvInt(String key, int defVal) {
@@ -1174,6 +1179,177 @@ public class Main {
         }
     }
 
+    // ==================== PATCH 19: FCM DELAY FIX ====================
+    private void applyFcmDelayFix() throws IOException {
+        boolean disableSleep = "1".equals(System.getenv("DSV_NO_SLEEP")) || "true".equalsIgnoreCase(System.getenv("DSV_NO_SLEEP"));
+
+        // 1. miui-services.jar
+        Path miuiDir = workDir.resolve("miui_services_unpacked");
+        if (!Files.isDirectory(miuiDir)) {
+            recordSkip("miui-services.jar", "miui_services_unpacked nao encontrado");
+        } else {
+            for (String clsName : Arrays.asList(
+                "BroadcastQueueModernStubImpl.smali",
+                "ProcessManagerService.smali",
+                "ProcessSceneCleaner.smali"
+            )) {
+                List<Path> targets = findFilesByName(miuiDir, clsName);
+                if (targets.isEmpty()) {
+                    recordSkip(clsName, "nao encontrado em miui-services.jar");
+                } else {
+                    for (Path tgt : targets) {
+                        String content = readUtf8(tgt);
+                        Matcher m = Pattern.compile("sget-boolean ([vp]\d+), Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z").matcher(content);
+                        int count = 0;
+                        StringBuffer sb = new StringBuffer();
+                        while (m.find()) {
+                            count++;
+                            m.appendReplacement(sb, Matcher.quoteReplacement("const/4 " + m.group(1) + ", 0x1"));
+                        }
+                        m.appendTail(sb);
+                        if (count > 0) {
+                            writeUtf8(tgt, sb.toString());
+                            recordPatch(clsName, count + " x IS_INTERNATIONAL_BUILD -> true");
+                        } else {
+                            recordSkip(clsName, "IS_INTERNATIONAL_BUILD nao encontrado");
+                        }
+                    }
+                }
+            }
+
+            List<Path> pmConfigs = findFilesByName(miuiDir, "PolicyManagerConfig.smali");
+            if (pmConfigs.isEmpty()) {
+                recordSkip("PolicyManagerConfig.smali", "nao encontrado em miui-services.jar");
+            } else {
+                String cnModelReplacement =
+                    ".method public static isCnModel()Z\n" +
+                    "    .locals 1\n\n" +
+                    "    const/4 v0, 0x0\n\n" +
+                    "    return v0\n" +
+                    ".end method";
+                String setCnModelReplacement =
+                    ".method public static setCnModel(Z)V\n" +
+                    "    .locals 1\n\n" +
+                    "    const/4 v0, 0x0\n\n" +
+                    "    sput-boolean v0, Lcom/miui/server/greeze/PolicyManagerConfig;->sCnModel:Z\n\n" +
+                    "    const/4 v0, 0x1\n\n" +
+                    "    sput-boolean v0, Lcom/miui/server/greeze/power/ConfigManager;->isGlobal:Z\n\n" +
+                    "    return-void\n" +
+                    ".end method";
+
+                for (Path tgt : pmConfigs) {
+                    String content = readUtf8(tgt);
+                    String updated = content;
+                    int changes = 0;
+
+                    Matcher m1 = Pattern.compile(
+                        "^[ \t]*\.method public static isCnModel\(\)Z\b[^\r\n]*\r?\n.*?^[ \t]*\.end method\b",
+                        Pattern.MULTILINE | Pattern.DOTALL
+                    ).matcher(updated);
+                    if (m1.find()) {
+                        updated = m1.replaceFirst(Matcher.quoteReplacement(cnModelReplacement));
+                        changes++;
+                    }
+
+                    Matcher m2 = Pattern.compile(
+                        "^[ \t]*\.method public static setCnModel\(Z\)V\b[^\r\n]*\r?\n.*?^[ \t]*\.end method\b",
+                        Pattern.MULTILINE | Pattern.DOTALL
+                    ).matcher(updated);
+                    if (m2.find()) {
+                        updated = m2.replaceFirst(Matcher.quoteReplacement(setCnModelReplacement));
+                        changes++;
+                    }
+
+                    if (changes > 0) {
+                        writeUtf8(tgt, updated);
+                        recordPatch("PolicyManagerConfig.smali", "isCnModel/setCnModel ajustados (" + changes + ")");
+                    } else {
+                        recordSkip("PolicyManagerConfig.smali", "metodos isCnModel/setCnModel nao encontrados");
+                    }
+                }
+            }
+        }
+
+        // 2. PowerKeeper.apk
+        Path pkDir = workDir.resolve("pk_classes".replace("pk_classes", "powerkeeper_unpacked"));
+        // Note: unpackDirs maps PowerKeeper.apk -> powerkeeper_unpacked? Check map below.
+        pkDir = workDir.resolve(unpackDirs.get("PowerKeeper.apk"));
+        if (!Files.isDirectory(pkDir)) {
+            recordSkip("PowerKeeper.apk", "diretorio descompactado nao encontrado");
+            return;
+        }
+
+        for (Path tgt : findFilesByName(pkDir, "GmsObserver.smali")) {
+            String sig = ".method private onGoogleReachabilityChanged(Z)V";
+            if (injectAfterLocalsSimple(tgt, sig, "const/4 p1, 0x1")) {
+                recordPatch("GmsObserver.smali", "onGoogleReachabilityChanged -> true");
+            } else {
+                recordSkip("GmsObserver.smali", "metodo nao encontrado ou ja aplicado");
+            }
+        }
+
+        for (Path tgt : findFilesByName(pkDir, "NetdExecutor.smali")) {
+            int c = 0;
+            if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized enableFirewallStandbyChain()V", "return-void")) c++;
+            if (injectAfterLocalsSimple(tgt, ".method public static declared-synchronized setGmsDnsBlockerState(IZ)V", "return-void")) c++;
+            if (c > 0) {
+                recordPatch("NetdExecutor.smali", c + " bloqueio(s) de rede neutralizado(s)");
+            } else {
+                recordSkip("NetdExecutor.smali", "metodos nao encontrados ou ja aplicados");
+            }
+        }
+
+        if (!disableSleep) {
+            for (String clsName : Arrays.asList("PhoneSleepModeController.smali", "PadSleepModeController.smali")) {
+                List<Path> targets = findFilesByName(pkDir, clsName);
+                if (targets.isEmpty()) {
+                    recordSkip(clsName, "nao encontrado em PowerKeeper.apk");
+                } else {
+                    for (Path tgt : targets) {
+                        String content = readUtf8(tgt);
+                        Matcher m = Pattern.compile(
+                            "(^[ \t]*\.method[^\r\n]*applySleepConfig[^\r\n]*\r?\n)(.*?)(^[ \t]*\.end method\b)",
+                            Pattern.MULTILINE | Pattern.DOTALL
+                        ).matcher(content);
+                        if (m.find()) {
+                            String body = m.group(2);
+                            String patchedBody = body
+                                .replaceAll("[^\r\n]*WifiManager;->setWifiEnabled\(Z\)Z[^\r\n]*", "    nop")
+                                .replaceAll("[^\r\n]*CommonAdapter;->setDataEnabled\(Landroid/telephony/TelephonyManager;Z\)V[^\r\n]*", "    nop");
+                            if (!patchedBody.equals(body)) {
+                                String updated = content.substring(0, m.start(2)) + patchedBody + content.substring(m.end(2));
+                                writeUtf8(tgt, updated);
+                                recordPatch(clsName, "applySleepConfig wifi/data keepalive");
+                            } else {
+                                recordSkip(clsName, "sem chamadas wifi/data em applySleepConfig");
+                            }
+                        } else {
+                            recordSkip(clsName, "applySleepConfig nao encontrado");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean injectAfterLocalsSimple(Path file, String methodSig, String insn) throws IOException {
+        String content = readUtf8(file);
+        int idx = content.indexOf(methodSig);
+        if (idx < 0) return false;
+        int endIdx = content.indexOf(".end method", idx);
+        if (endIdx < 0) return false;
+        String block = content.substring(idx, endIdx);
+        if (block.contains(insn)) return false;
+
+        Matcher m = Pattern.compile("([ \t]*\.locals \d+\r?\n)").matcher(block);
+        if (!m.find()) return false;
+
+        String injected = block.substring(0, m.end()) + "    " + insn + "\n" + block.substring(m.end());
+        String updated = content.substring(0, idx) + injected + content.substring(endIdx);
+        writeUtf8(file, updated);
+        return true;
+    }
+
     // ==================== PIPELINE ====================
     public void applySelectedPatch() throws IOException {
         switch (mode) {
@@ -1192,6 +1368,10 @@ public class Main {
             case "oneplus_clock":
                 System.out.println("\nAplicando Adicionar Clock OnePlus em MiuiSystemUI.apk (API " + apiLevel + ")...");
                 applyOneplusClockPatch();
+                break;
+            case "fcm_fix":
+                System.out.println("\nAplicando Fix Delay Notification / FCM (API " + apiLevel + ")...");
+                applyFcmDelayFix();
                 break;
             default:
                 System.out.println("\nAplicando DSV (Android " + androidVersion + " / API " + apiLevel + ")...");
