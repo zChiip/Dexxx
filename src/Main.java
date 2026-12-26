@@ -105,7 +105,7 @@ public class Main {
     public boolean checkTools() {
         if ("fpsprops".equals(mode)) {
             if (findFpsSmali() == null) {
-                System.out.println(tagErr("ERRO") + " Phone_GamesPropsUtils.smali nao encontrado em " + fpsDir + " ou " + baseDir);
+                System.out.println(tagErr("ERRO") + " Phone_GamesPropsUtils.smali nao encontrado em " + fpsDir + ", " + baseDir + " ou embutido no patcher.dex");
                 return false;
             }
         }
@@ -127,6 +127,13 @@ public class Main {
                 if (!found.isEmpty()) return found.get(0);
             } catch (IOException ignored) {}
         }
+        try (InputStream is = Main.class.getResourceAsStream("/assets/fps/Phone_GamesPropsUtils.smali")) {
+            if (is != null) {
+                Path extracted = workDir.resolve("Phone_GamesPropsUtils.smali");
+                Files.copy(is, extracted, StandardCopyOption.REPLACE_EXISTING);
+                return extracted;
+            }
+        } catch (IOException ignored) {}
         return null;
     }
 
