@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: libs
-          key: smali-2.5.2-v6
+          key: smali-2.5.2-v8
 
       - name: Build patcher.dex
         run: |
@@ -66,8 +66,9 @@ jobs:
           )
           cp run.sh dist/run.sh
           chmod +x dist/run.sh
-          printf '%s
-' '1. Extraia patcher.dex e run.sh na mesma pasta.' '2. Coloque os arquivos em input/.' '3. Execute run.sh no MT Manager.' > dist/instructions.txt
+          echo "1. Extraia patcher.dex e run.sh na mesma pasta." > dist/instructions.txt
+          echo "2. Coloque os arquivos em input/." >> dist/instructions.txt
+          echo "3. Execute run.sh no MT Manager." >> dist/instructions.txt
           (cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt)
 
       - name: Upload artifact
