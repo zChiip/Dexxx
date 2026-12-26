@@ -8,13 +8,15 @@ if [ ! -f "$DEX_FILE" ]; then
     exit 1
 fi
 
-if [ "$(id -u)" = "0" ] && [ -d "/data/local" ]; then
-    WORK_BASE="/data/local/UnpackerDSV_MOD"
-else
-    WORK_BASE="$SCRIPT_DIR"
-fi
-
+WORK_BASE="$SCRIPT_DIR"
 mkdir -p "$WORK_BASE/input" "$WORK_BASE/fps" "$WORK_BASE/output" 2>/dev/null
+
+CP="$DEX_FILE"
+for extra in "$SCRIPT_DIR/baksmali.dex" "$SCRIPT_DIR/smali.dex" "$SCRIPT_DIR/libs/baksmali.jar" "$SCRIPT_DIR/libs/smali.jar"; do
+    if [ -f "$extra" ]; then
+        CP="$CP:$extra"
+    fi
+done
 
 run_dex() {
     mode="$1"
@@ -27,13 +29,13 @@ run_dex() {
     echo
 
     if command -v dalvikvm >/dev/null 2>&1; then
-        dalvikvm -Xmx1536m -cp "$DEX_FILE" Main "$mode" "$WORK_BASE"
+        dalvikvm -Xmx1536m -cp "$CP" Main "$mode" "$WORK_BASE"
     elif [ -x "/system/bin/dalvikvm64" ]; then
-        /system/bin/dalvikvm64 -Xmx1536m -cp "$DEX_FILE" Main "$mode" "$WORK_BASE"
+        /system/bin/dalvikvm64 -Xmx1536m -cp "$CP" Main "$mode" "$WORK_BASE"
     elif [ -x "/system/bin/dalvikvm" ]; then
-        /system/bin/dalvikvm -Xmx1536m -cp "$DEX_FILE" Main "$mode" "$WORK_BASE"
+        /system/bin/dalvikvm -Xmx1536m -cp "$CP" Main "$mode" "$WORK_BASE"
     elif command -v app_process >/dev/null 2>&1; then
-        CLASSPATH="$DEX_FILE" app_process / Main "$mode" "$WORK_BASE"
+        CLASSPATH="$CP" app_process / Main "$mode" "$WORK_BASE"
     else
         echo "\033[31;1m[ERRO]\033[0m dalvikvm/app_process nao encontrado neste sistema."
         return 1
@@ -51,7 +53,7 @@ while true; do
     echo "          MT Manager Native Patcher"
     echo "        ------------------------------"
     echo "\033[37;1m"
-    echo "  1) DSV disable signature verification Android 16 e 17"
+    echo "  1) DSV disable signature verification Android 16/17"
     echo "  2) Correcao Internal Error Android System"
     echo "  3) Spoof Games unlock Graficos e FPS"
     echo "  4) Unlock DeviceLevel (v:1,c:3,g:3)"
