@@ -232,7 +232,14 @@ public class Main {
             Path smaliDir = outDir.resolve("smali_" + stem);
             deleteRecursive(smaliDir);
             Files.createDirectories(smaliDir);
-            com.android.tools.baksmali.Main.main(new String[]{ "d", dex.toString(), "-o", smaliDir.toString() });
+            try {
+                Class.forName("com.android.tools.baksmali.Main")
+                    .getMethod("main", String[].class)
+                    .invoke(null, (Object) new String[]{ "d", dex.toString(), "-o", smaliDir.toString() });
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                if (ite.getCause() instanceof Exception) throw (Exception) ite.getCause();
+                throw ite;
+            }
             System.out.println("  [OK] " + dex.getFileName() + " -> " + smaliDir.getFileName());
         }
     }
@@ -244,9 +251,16 @@ public class Main {
         for (Path dir : smaliDirs) {
             String outDexName = dir.getFileName().toString().replace("smali_", "") + ".dex";
             Path outDex = dir.getParent().resolve(outDexName);
-            com.android.tools.smali.Main.main(new String[]{
-                "a", dir.toString(), "-o", outDex.toString(), "--api", String.valueOf(smaliApiLevel)
-            });
+            try {
+                Class.forName("com.android.tools.smali.Main")
+                    .getMethod("main", String[].class)
+                    .invoke(null, (Object) new String[]{
+                        "a", dir.toString(), "-o", outDex.toString(), "--api", String.valueOf(smaliApiLevel)
+                    });
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                if (ite.getCause() instanceof Exception) throw (Exception) ite.getCause();
+                throw ite;
+            }
             deleteRecursive(dir);
         }
         System.out.println("    [OK] " + jarName + ": classes compiladas");
