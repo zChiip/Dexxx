@@ -1,335 +1,353 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 import java.util.regex.*;
 import java.util.zip.*;
 
 public class Main {
+    private static final String GREEN = "\033[32;1m";
+    private static final String RED = "\033[31;1m";
+    private static final String RESET = "\033[0m";
+
     private final String mode;
     private final int androidVersion;
     private final int apiLevel;
     private final int smaliApiLevel;
+
     private final Path baseDir;
     private final Path inputDir;
-    private final Path outputDir;
     private final Path fpsDir;
-    private final Path workDir;
+    private final Path outputDir;
+    private Path workDir;
+
     private final String reportName;
+    private final List<String> targetJars;
+    private final Map<String, String> unpackDirs = new LinkedHashMap<>();
 
-    private final List<String> patched = new ArrayList<>();
-    private final List<String> skipped = new ArrayList<>();
+    private final List<Map<String, String>> patchedFiles = Collections.synchronizedList(new ArrayList<>());
+    private final List<Map<String, String>> skippedFiles = Collections.synchronizedList(new ArrayList<>());
 
-    private static final Map<String, String> UNPACK_DIRS = new LinkedHashMap<>();
-    static {
-        UNPACK_DIRS.put("framework.jar", "framework_unpacked");
-        UNPACK_DIRS.put("services.jar", "services_unpacked");
-        UNPACK_DIRS.put("miui-services.jar", "miui_services_unpacked");
-        UNPACK_DIRS.put("MiuiBooster.jar", "miui_booster_unpacked");
-        UNPACK_DIRS.put("MiuiSystemUI.apk", "miui_systemui_unpacked");
-        UNPACK_DIRS.put("PowerKeeper.apk", "powerkeeper_unpacked");
-    }
-
-    public Main(String mode, int androidVersion, Path baseDir, Path inputDir, Path outputDir, Path fpsDir) throws IOException {
+    public Main(String mode, int androidVersion, Path baseDir) {
         this.mode = mode;
         this.androidVersion = androidVersion;
         this.baseDir = baseDir;
-        this.inputDir = inputDir;
-        this.outputDir = outputDir;
-        this.fpsDir = fpsDir;
+        this.inputDir = baseDir.resolve("input");
+        this.fpsDir = baseDir.resolve("fps");
+        this.outputDir = baseDir.resolve("output");
 
-        int defaultApi = androidVersion >= 16 ? 36 : 35;
-        this.apiLevel = parseEnvInt("DSV_A16_ANDROID_API", parseEnvInt("DSV_ANDROID_API", defaultApi));
+        this.apiLevel = parseEnvInt("DSV_A16_ANDROID_API", parseEnvInt("DSV_ANDROID_API", 36));
         this.smaliApiLevel = parseEnvInt("DSV_A16_SMALI_API", parseEnvInt("DSV_SMALI_API", 33));
 
         switch (mode) {
-            case "sysfix": this.reportName = "sysfix_report.json"; break;
-            case "fpsprops": this.reportName = "unlock_fps_report.json"; break;
-            case "devicelevel": this.reportName = "devicelevel_report.json"; break;
-            case "oneplus_clock": this.reportName = "oneplus_clock_report.json"; break;
-            case "fix_notif_delay": this.reportName = "fix_notif_delay_report.json"; break;
-            default: this.reportName = "dsv_a16_report.json"; break;
+            case "sysfix":
+                this.reportName = "sysfix_report.json";
+                this.targetJars = Collections.singletonList("services.jar");
+                break;
+            case "fpsprops":
+                this.reportName = "unlock_fps_report.json";
+                this.targetJars = Collections.singletonList("framework.jar");
+                break;
+            case "devicelevel":
+                this.reportName = "devicelevel_report.json";
+                this.targetJars = Collections.singletonList("MiuiBooster.jar");
+                break;
+            case "oneplus_clock":
+                this.reportName = "oneplus_clock_report.json";
+                this.targetJars = Collections.singletonList("MiuiSystemUI.apk");
+                break;
+            default:
+                this.reportName = "dsv_a16_report.json";
+                this.targetJars = Arrays.asList("framework.jar", "services.jar", "miui-services.jar");
+                break;
         }
 
-        Files.createDirectories(inputDir);
-        Files.createDirectories(outputDir);
-        Files.createDirectories(fpsDir);
-        this.workDir = Files.createTempDirectory("ci_" + mode + "_");
+        unpackDirs.put("framework.jar", "framework_unpacked");
+        unpackDirs.put("services.jar", "services_unpacked");
+        unpackDirs.put("miui-services.jar", "miui_services_unpacked");
+        unpackDirs.put("MiuiBooster.jar", "miui_booster_unpacked");
+        unpackDirs.put("MiuiSystemUI.apk", "miui_systemui_unpacked");
     }
 
-    private static int parseEnvInt(String key, int fallback) {
+    private static int parseEnvInt(String key, int defVal) {
         String v = System.getenv(key);
-        if (v == null || v.isBlank()) return fallback;
-        try { return Integer.parseInt(v.trim()); } catch (NumberFormatException e) { return fallback; }
+        if (v != null && !v.trim().isEmpty()) {
+            try {
+                return Integer.parseInt(v.trim());
+            } catch (NumberFormatException ignored) {}
+        }
+        return defVal;
     }
 
-    public static void main(String[] args) {
+    private static String tagOk(String label) {
+        return GREEN + "[" + label + "]" + RESET;
+    }
+
+    private static String tagErr(String label) {
+        return RED + "[" + label + "]" + RESET;
+    }
+
+    public boolean initDirs() {
         try {
-            String mode = "dsv16";
-            int androidVer = 16;
-            Path base = Paths.get(".").toAbsolutePath().normalize();
-            Path input = base.resolve("input");
-            Path output = base.resolve("output");
-            Path fps = base.resolve("assets/fps");
-
-            for (int i = 0; i < args.length; i++) {
-                switch (args[i]) {
-                    case "--mode": mode = args[++i]; break;
-                    case "--android-version": androidVer = Integer.parseInt(args[++i]); break;
-                    case "--base": base = Paths.get(args[++i]).toAbsolutePath().normalize(); break;
-                    case "--input": input = Paths.get(args[++i]).toAbsolutePath().normalize(); break;
-                    case "--output": output = Paths.get(args[++i]).toAbsolutePath().normalize(); break;
-                    case "--fps-dir": fps = Paths.get(args[++i]).toAbsolutePath().normalize(); break;
-                }
-            }
-
-            Main patcher = new Main(mode, androidVer, base, input, output, fps);
-            patcher.run();
-            System.out.println("[OK] Concluido! Arquivos finais em: " + output);
-        } catch (Exception e) {
-            System.err.println("ERROR: " + e.getMessage());
-            e.printStackTrace();
-            System.exit(1);
+            Files.createDirectories(inputDir);
+            Files.createDirectories(fpsDir);
+            Files.createDirectories(outputDir);
+            workDir = baseDir.resolve("work_" + mode + "_" + System.currentTimeMillis());
+            Files.createDirectories(workDir);
+            return true;
+        } catch (IOException e) {
+            System.out.println(tagErr("ERRO") + " Falha ao criar diretorios em " + baseDir + ": " + e.getMessage());
+            return false;
         }
     }
 
-    private List<String> getTargetJars() {
-        switch (mode) {
-            case "sysfix": return Collections.singletonList("services.jar");
-            case "fpsprops": return Collections.singletonList("framework.jar");
-            case "devicelevel": return Collections.singletonList("MiuiBooster.jar");
-            case "oneplus_clock": return Collections.singletonList("MiuiSystemUI.apk");
-            case "fix_notif_delay": return Arrays.asList("PowerKeeper.apk", "miui-services.jar", "MiuiSystemUI.apk");
-            default: return Arrays.asList("framework.jar", "services.jar", "miui-services.jar");
-        }
-    }
-
-    private void recordPatch(String target, String detail) {
-        patched.add("{\"target\":" + jsonQuote(target) + ",\"detail\":" + jsonQuote(detail) + "}");
-        System.out.println("  [PATCH] " + target + " (" + detail + ")");
-    }
-
-    private void recordSkip(String target, String reason) {
-        skipped.add("{\"target\":" + jsonQuote(target) + ",\"reason\":" + jsonQuote(reason) + "}");
-        System.out.println("  [SKIP] " + target + ": " + reason);
-    }
-
-    private static String jsonQuote(String s) {
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"";
-    }
-
-    public void run() throws Exception {
-        try {
-            List<String> targets = getTargetJars();
-            if ("fpsprops".equals(mode) && findFpsSmali() == null) {
-                throw new FileNotFoundException("Phone_GamesPropsUtils.smali nao encontrado em " + fpsDir + " ou " + baseDir);
-            }
-
-            validateStrictInputs(targets);
-
-            List<String> existing = new ArrayList<>();
-            for (String jar : targets) {
-                Path src = resolveInput(jar);
-                if (src != null) {
-                    Path dst = workDir.resolve(jar);
-                    Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
-                    System.out.println("  -> Origem de " + jar + ": " + src);
-                    existing.add(jar);
-                }
-            }
-            if (existing.isEmpty()) {
-                throw new FileNotFoundException("Nenhum arquivo necessario encontrado para o modo " + mode);
-            }
-
-            for (String jar : existing) {
-                Path outDir = workDir.resolve(UNPACK_DIRS.get(jar));
-                unzip(workDir.resolve(jar), outDir);
-                decompileDex(outDir, jar);
-            }
-
-            applySelectedPatch();
-            writeReport();
-
-            for (String jar : existing) {
-                Path outDir = workDir.resolve(UNPACK_DIRS.get(jar));
-                recompileDex(outDir, jar);
-                Path packed = workDir.resolve(jar);
-                repackAligned(outDir, packed, jar.toLowerCase(Locale.ROOT).endsWith(".apk"));
-                Path finalOut = outputDir.resolve(jar);
-                Files.copy(packed, finalOut, StandardCopyOption.REPLACE_EXISTING);
-                System.out.println("  [OK] Salvo: " + finalOut);
-                deleteRecursive(outDir);
-            }
-        } finally {
-            deleteRecursive(workDir);
-        }
-    }
-
-    private void validateStrictInputs(List<String> targets) throws IOException {
-        Set<String> allowed = new HashSet<>(targets);
-        if (allowed.contains("PowerKeeper.apk")) allowed.add("powerkeeper.apk");
-
-        try (var stream = Files.list(inputDir)) {
-            List<String> wrong = stream
-                .filter(Files::isRegularFile)
-                .map(p -> p.getFileName().toString())
-                .filter(n -> !"out".equals(n) && !allowed.contains(n))
-                .sorted()
-                .toList();
-            if (!wrong.isEmpty()) {
-                throw new IllegalArgumentException("Arquivo(s) incompativel(is) com '" + mode + "': " + String.join(", ", wrong));
+    public boolean checkTools() {
+        if ("fpsprops".equals(mode)) {
+            if (findFpsSmali() == null) {
+                System.out.println(tagErr("ERRO") + " Phone_GamesPropsUtils.smali nao encontrado em " + fpsDir + " ou " + baseDir);
+                return false;
             }
         }
-
-        List<String> missing = new ArrayList<>();
-        for (String req : targets) {
-            if (resolveInput(req) == null) missing.add(req);
-        }
-        if (!missing.isEmpty()) {
-            throw new FileNotFoundException("Faltam arquivo(s) obrigatorio(s) para '" + mode + "': " + String.join(", ", missing));
-        }
+        return true;
     }
 
-    private Path resolveInput(String jar) {
-        List<Path> cands = new ArrayList<>(Arrays.asList(inputDir.resolve(jar), baseDir.resolve(jar)));
-        if ("PowerKeeper.apk".equals(jar)) {
-            cands.add(inputDir.resolve("powerkeeper.apk"));
-            cands.add(baseDir.resolve("powerkeeper.apk"));
-        }
-        for (Path c : cands) {
+    private Path findFpsSmali() {
+        List<Path> candidates = Arrays.asList(
+            fpsDir.resolve("Phone_GamesPropsUtils.smali"),
+            baseDir.resolve("Phone_GamesPropsUtils.smali"),
+            inputDir.resolve("Phone_GamesPropsUtils.smali")
+        );
+        for (Path c : candidates) {
             if (Files.isRegularFile(c)) return c;
         }
+        if (Files.isDirectory(fpsDir)) {
+            try {
+                List<Path> found = findFilesByExt(fpsDir, ".smali");
+                if (!found.isEmpty()) return found.get(0);
+            } catch (IOException ignored) {}
+        }
         return null;
     }
 
-    private Path findFpsSmali() throws IOException {
-        Path[] fixed = { fpsDir.resolve("Phone_GamesPropsUtils.smali"), baseDir.resolve("Phone_GamesPropsUtils.smali") };
-        for (Path p : fixed) {
-            if (Files.isRegularFile(p)) return p;
-        }
-        if (Files.isDirectory(fpsDir)) {
-            try (var stream = Files.walk(fpsDir)) {
-                return stream.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".smali")).findFirst().orElse(null);
+    private void prepareInputJars() {
+        for (String jar : targetJars) {
+            List<Path> candidates = Arrays.asList(
+                inputDir.resolve(jar),
+                baseDir.resolve(jar)
+            );
+            Path dstWork = workDir.resolve(jar);
+            for (Path src : candidates) {
+                if (Files.isRegularFile(src)) {
+                    try {
+                        Files.copy(src, dstWork, StandardCopyOption.REPLACE_EXISTING);
+                        System.out.println("  -> Origem de " + jar + ": " + src);
+                        break;
+                    } catch (IOException e) {
+                        System.out.println(tagErr("ERRO") + " Falha ao copiar " + src + ": " + e.getMessage());
+                    }
+                }
             }
         }
-        return null;
     }
 
-    private void decompileDex(Path outDir, String jarName) throws Exception {
-        List<Path> dexFiles;
-        try (var stream = Files.walk(outDir)) {
-            dexFiles = stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".dex"))
-                .sorted(Comparator.comparing((Path p) -> "classes.dex".equals(p.getFileName().toString()) ? 0 : 1)
-                    .thenComparing(p -> p.getFileName().toString()))
-                .toList();
+    public List<String> checkTargetFiles() {
+        System.out.println("Pasta de entrada: " + inputDir);
+        System.out.println("Pasta de destino: " + outputDir + "\n");
+
+        prepareInputJars();
+        List<String> existing = new ArrayList<>();
+        for (String jar : targetJars) {
+            if (Files.exists(workDir.resolve(jar))) {
+                existing.add(jar);
+                System.out.println(tagOk("OK") + " " + jar + " pronto");
+            } else {
+                System.out.println(tagErr("FALTA") + " " + jar + " nao encontrado. Coloque em " + inputDir.resolve(jar) + " ou " + baseDir.resolve(jar) + ".");
+            }
         }
+        if (existing.isEmpty()) {
+            System.out.println(tagErr("ERRO") + " Nenhum arquivo necessario encontrado para executar esta opcao.");
+        }
+        return existing;
+    }
+
+    public boolean unpackJar(String jarFile) {
+        Path jarPath = workDir.resolve(jarFile);
+        Path outDir = workDir.resolve(unpackDirs.get(jarFile));
+        System.out.println("\nExtraindo " + jarFile + "...");
+
+        try {
+            deleteRecursively(outDir);
+            Files.createDirectories(outDir);
+
+            try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(Files.newInputStream(jarPath)))) {
+                ZipEntry entry;
+                byte[] buffer = new byte[65536];
+                while ((entry = zis.getNextEntry()) != null) {
+                    Path target = outDir.resolve(entry.getName()).normalize();
+                    if (!target.startsWith(outDir)) {
+                        throw new IOException("Entrada ZIP invalida: " + entry.getName());
+                    }
+                    if (entry.isDirectory()) {
+                        Files.createDirectories(target);
+                    } else {
+                        if (target.getParent() != null) Files.createDirectories(target.getParent());
+                        try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(target))) {
+                            int len;
+                            while ((len = zis.read(buffer)) > 0) {
+                                os.write(buffer, 0, len);
+                            }
+                        }
+                    }
+                    zis.closeEntry();
+                }
+            }
+            System.out.println(tagOk("OK") + " " + jarFile + " extraido em " + outDir.getFileName());
+            unpackDexFiles(outDir, jarFile);
+            return true;
+        } catch (Exception e) {
+            System.out.println(tagErr("ERRO") + " Falha ao extrair " + jarFile + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void unpackDexFiles(Path jarDir, String jarName) throws IOException {
+        List<Path> dexFiles = findFilesByExt(jarDir, ".dex");
+        dexFiles.sort((a, b) -> {
+            String na = a.getFileName().toString();
+            String nb = b.getFileName().toString();
+            int pa = "classes.dex".equals(na) ? 0 : 1;
+            int pb = "classes.dex".equals(nb) ? 0 : 1;
+            if (pa != pb) return Integer.compare(pa, pb);
+            return na.compareTo(nb);
+        });
+
         if (dexFiles.isEmpty()) {
             System.out.println("[INFO] Sem arquivos DEX em " + jarName);
             return;
         }
-        for (Path dex : dexFiles) {
-            String stem = dex.getFileName().toString().replaceFirst("\\.dex$", "");
-            Path smaliDir = outDir.resolve("smali_" + stem);
-            deleteRecursive(smaliDir);
+
+        for (Path dexFile : dexFiles) {
+            String fileName = dexFile.getFileName().toString();
+            String dexName = fileName.substring(0, fileName.lastIndexOf('.'));
+            Path smaliDir = jarDir.resolve("smali_" + dexName);
+            deleteRecursively(smaliDir);
             Files.createDirectories(smaliDir);
-            try {
-                Class.forName("com.android.tools.baksmali.Main")
-                    .getMethod("main", String[].class)
-                    .invoke(null, (Object) new String[]{ "d", dex.toString(), "-o", smaliDir.toString() });
-            } catch (java.lang.reflect.InvocationTargetException ite) {
-                if (ite.getCause() instanceof Exception) throw (Exception) ite.getCause();
-                throw ite;
+
+            boolean ok = runBaksmali(dexFile, smaliDir);
+            if (ok) {
+                System.out.println("  " + tagOk("OK") + " " + fileName + " -> " + smaliDir.getFileName());
+            } else {
+                System.out.println("  " + tagErr("ERRO") + " Falha no baksmali em " + fileName);
             }
-            System.out.println("  [OK] " + dex.getFileName() + " -> " + smaliDir.getFileName());
         }
     }
 
-    private void recompileDex(Path outDir, String jarName) throws Exception {
-        List<Path> smaliDirs = listSmaliDirs(outDir);
-        if (smaliDirs.isEmpty()) return;
-        System.out.println("\n  Recompilando DEX de " + jarName + "...");
-        for (Path dir : smaliDirs) {
-            String outDexName = dir.getFileName().toString().replace("smali_", "") + ".dex";
-            Path outDex = dir.getParent().resolve(outDexName);
-            try {
-                Class.forName("com.android.tools.smali.Main")
-                    .getMethod("main", String[].class)
-                    .invoke(null, (Object) new String[]{
-                        "a", dir.toString(), "-o", outDex.toString(), "--api", String.valueOf(smaliApiLevel)
-                    });
-            } catch (java.lang.reflect.InvocationTargetException ite) {
-                if (ite.getCause() instanceof Exception) throw (Exception) ite.getCause();
-                throw ite;
+    private boolean runBaksmali(Path dexPath, Path smaliDir) {
+        try {
+            org.jf.baksmali.Main.main(new String[]{
+                "d",
+                dexPath.toAbsolutePath().toString(),
+                "-o",
+                smaliDir.toAbsolutePath().toString()
+            });
+            return true;
+        } catch (Throwable t) {
+            t.printStackTrace();
+            return false;
+        }
+    }
+
+    private boolean runSmali(Path smaliDir, Path outDex) {
+        try {
+            org.jf.smali.Main.main(new String[]{
+                "a",
+                smaliDir.toAbsolutePath().toString(),
+                "-o",
+                outDex.toAbsolutePath().toString(),
+                "--api",
+                String.valueOf(smaliApiLevel)
+            });
+            return Files.exists(outDex);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            return false;
+        }
+    }
+
+    private void recordPatch(String label, String detail) {
+        Map<String, String> item = new LinkedHashMap<>();
+        item.put("target", label);
+        item.put("detail", detail);
+        patchedFiles.add(item);
+        System.out.println("  " + tagOk("PATCH") + " " + label + " (" + detail + ")");
+    }
+
+    private void recordSkip(String label, String reason) {
+        Map<String, String> item = new LinkedHashMap<>();
+        item.put("target", label);
+        item.put("reason", reason);
+        skippedFiles.add(item);
+        System.out.println("  " + tagErr("SKIP") + " " + label + ": " + reason);
+    }
+
+    private List<Path> listSmaliDirs(Path unpackedRoot) {
+        if (!Files.isDirectory(unpackedRoot)) return Collections.emptyList();
+        List<Path> list = new ArrayList<>();
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(unpackedRoot)) {
+            for (Path p : ds) {
+                if (Files.isDirectory(p) && p.getFileName().toString().startsWith("smali_classes")) {
+                    list.add(p);
+                }
             }
-            deleteRecursive(dir);
-        }
-        System.out.println("    [OK] " + jarName + ": classes compiladas");
+        } catch (IOException ignored) {}
+        list.sort((a, b) -> {
+            String na = a.getFileName().toString();
+            String nb = b.getFileName().toString();
+            int pa = "smali_classes".equals(na) ? 0 : 1;
+            int pb = "smali_classes".equals(nb) ? 0 : 1;
+            if (pa != pb) return Integer.compare(pa, pb);
+            return na.compareTo(nb);
+        });
+        return list;
     }
 
-    private List<Path> listSmaliDirs(Path root) throws IOException {
-        if (!Files.isDirectory(root)) return Collections.emptyList();
-        try (var stream = Files.list(root)) {
-            return stream.filter(p -> Files.isDirectory(p) && p.getFileName().toString().startsWith("smali_classes"))
-                .sorted(Comparator.comparing((Path p) -> "smali_classes".equals(p.getFileName().toString()) ? 0 : 1)
-                    .thenComparing(p -> p.getFileName().toString()))
-                .toList();
-        }
-    }
-
-    private void applySelectedPatch() throws IOException {
-        switch (mode) {
-            case "sysfix": applyAndroidSystemFix(); break;
-            case "fpsprops": applyFpsPropsPatch(); break;
-            case "devicelevel": applyDeviceLevelPatch(); break;
-            case "oneplus_clock": applyOnePlusClockPatch(); break;
-            case "fix_notif_delay": applyFixNotifDelay(); break;
-            default: applyDsvA16(); break;
-        }
-    }
-
-    private void writeReport() throws IOException {
-        String json = "{\n"
-            + "  \"mode\": " + jsonQuote(mode) + ",\n"
-            + "  \"android_version\": " + androidVersion + ",\n"
-            + "  \"api_level\": " + apiLevel + ",\n"
-            + "  \"input_dir\": " + jsonQuote(inputDir.toString()) + ",\n"
-            + "  \"output_dir\": " + jsonQuote(outputDir.toString()) + ",\n"
-            + "  \"patched_files\": [" + String.join(", ", patched) + "],\n"
-            + "  \"skipped_files\": [" + String.join(", ", skipped) + "]\n"
-            + "}\n";
-        Path report = outputDir.resolve(reportName);
-        Files.writeString(report, json, StandardCharsets.UTF_8);
-        System.out.println("Relatorio salvo em: " + report);
-    }
-
+    // ==================== PATCH 17: DEVICE LEVEL ====================
     private void applyDeviceLevelPatch() throws IOException {
         Path mb = workDir.resolve("miui_booster_unpacked");
-        List<Path> targets = findByName(mb, "DeviceLevelUtils.smali");
+        if (!Files.isDirectory(mb)) {
+            recordSkip("DeviceLevelUtils.smali", "miui_booster_unpacked nao encontrado");
+            return;
+        }
+        List<Path> targets = findFilesByName(mb, "DeviceLevelUtils.smali");
         if (targets.isEmpty()) {
             recordSkip("DeviceLevelUtils.smali", "nao encontrado em MiuiBooster.jar");
             return;
         }
-        String replacement =
-            ".method public initDeviceLevel()V\n"
-            + "    .registers 2\n\n"
-            + "    const-string v0, \"v:1,c:3,g:3\"\n\n"
-            + "    .line 130\n"
-            + "    invoke-direct {p0, v0}, Lcom/miui/performance/DeviceLevelUtils;->parseDeviceLevelList(Ljava/lang/String;)V\n\n"
-            + "    .line 140\n"
-            + "    return-void\n"
-            + ".end method";
-        Pattern pat = Pattern.compile(
+
+        String replacementBlock =
+            ".method public initDeviceLevel()V\n" +
+            "    .registers 2\n\n" +
+            "    const-string v0, \"v:1,c:3,g:3\"\n\n" +
+            "    .line 130\n" +
+            "    invoke-direct {p0, v0}, Lcom/miui/performance/DeviceLevelUtils;->parseDeviceLevelList(Ljava/lang/String;)V\n\n" +
+            "    .line 140\n" +
+            "    return-void\n" +
+            ".end method";
+
+        Pattern methodPattern = Pattern.compile(
             "^[ \\t]*\\.method[^\\r\\n]*\\binitDeviceLevel\\(\\)V\\b[^\\r\\n]*\\r?\\n.*?^[ \\t]*\\.end method\\b[^\\r\\n]*",
             Pattern.MULTILINE | Pattern.DOTALL
         );
+
         for (Path tgt : targets) {
-            String txt = readUtf8(tgt);
-            Matcher m = pat.matcher(txt);
+            String content = readUtf8(tgt);
+            Matcher m = methodPattern.matcher(content);
             int count = 0;
             StringBuffer sb = new StringBuffer();
             while (m.find()) {
-                m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
                 count++;
+                m.appendReplacement(sb, Matcher.quoteReplacement(replacementBlock));
             }
             m.appendTail(sb);
             if (count > 0) {
@@ -341,48 +359,54 @@ public class Main {
         }
     }
 
-    private void applyOnePlusClockPatch() throws IOException {
+    // ==================== PATCH 18: ONEPLUS CLOCK ====================
+    private void applyOneplusClockPatch() throws IOException {
         Path sysui = workDir.resolve("miui_systemui_unpacked");
-        List<Path> targets = findByName(sysui, "MiuiClock.smali");
+        if (!Files.isDirectory(sysui)) {
+            recordSkip("MiuiClock.smali", "miui_systemui_unpacked nao encontrado");
+            return;
+        }
+        List<Path> targets = findFilesByName(sysui, "MiuiClock.smali");
         if (targets.isEmpty()) {
             recordSkip("MiuiClock.smali", "nao encontrado em MiuiSystemUI.apk");
             return;
         }
-        String block =
-            ".method public final applyRedHourOne()V\n"
-            + "    .registers 10\n\n"
-            + "    invoke-virtual {p0}, Landroid/widget/TextView;->getText()Ljava/lang/CharSequence;\n"
-            + "    move-result-object v0\n\n"
-            + "    if-eqz v0, :cond_return\n\n"
-            + "    invoke-interface {v0}, Ljava/lang/CharSequence;->toString()Ljava/lang/String;\n"
-            + "    move-result-object v1\n\n"
-            + "    const-string v2, \":\"\n"
-            + "    invoke-virtual {v1, v2}, Ljava/lang/String;->indexOf(Ljava/lang/String;)I\n"
-            + "    move-result v2\n\n"
-            + "    if-lez v2, :cond_return\n\n"
-            + "    const-string v5, \" \"\n"
-            + "    invoke-virtual {v1, v5, v2}, Ljava/lang/String;->lastIndexOf(Ljava/lang/String;I)I\n"
-            + "    move-result v5\n\n"
-            + "    add-int/lit8 v3, v5, 0x1\n\n"
-            + "    if-ge v3, v2, :cond_return\n\n"
-            + "    invoke-virtual {v1, v3}, Ljava/lang/String;->charAt(I)C\n"
-            + "    move-result v6\n\n"
-            + "    const/16 v8, 0x30\n"
-            + "    if-lt v6, v8, :cond_return\n\n"
-            + "    const/16 v8, 0x39\n"
-            + "    if-gt v6, v8, :cond_return\n\n"
-            + "    new-instance v4, Landroid/text/SpannableString;\n"
-            + "    invoke-direct {v4, v1}, Landroid/text/SpannableString;-><init>(Ljava/lang/CharSequence;)V\n\n"
-            + "    new-instance v7, Landroid/text/style/ForegroundColorSpan;\n"
-            + "    const v8, -0x10000\n"
-            + "    invoke-direct {v7, v8}, Landroid/text/style/ForegroundColorSpan;-><init>(I)V\n\n"
-            + "    add-int/lit8 v8, v3, 0x1\n"
-            + "    const/16 v6, 0x21\n\n"
-            + "    invoke-interface {v4, v7, v3, v8, v6}, Landroid/text/Spannable;->setSpan(Ljava/lang/Object;III)V\n\n"
-            + "    invoke-virtual {p0, v4}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V\n\n"
-            + "    :cond_return\n"
-            + "    return-void\n"
-            + ".end method";
+
+        String applyRedHourOneBlock =
+            ".method public final applyRedHourOne()V\n" +
+            "    .registers 10\n\n" +
+            "    invoke-virtual {p0}, Landroid/widget/TextView;->getText()Ljava/lang/CharSequence;\n" +
+            "    move-result-object v0\n\n" +
+            "    if-eqz v0, :cond_return\n\n" +
+            "    invoke-interface {v0}, Ljava/lang/CharSequence;->toString()Ljava/lang/String;\n" +
+            "    move-result-object v1\n\n" +
+            "    const-string v2, \":\"\n" +
+            "    invoke-virtual {v1, v2}, Ljava/lang/String;->indexOf(Ljava/lang/String;)I\n" +
+            "    move-result v2\n\n" +
+            "    if-lez v2, :cond_return\n\n" +
+            "    const-string v5, \" \"\n" +
+            "    invoke-virtual {v1, v5, v2}, Ljava/lang/String;->lastIndexOf(Ljava/lang/String;I)I\n" +
+            "    move-result v5\n\n" +
+            "    add-int/lit8 v3, v5, 0x1\n\n" +
+            "    if-ge v3, v2, :cond_return\n\n" +
+            "    invoke-virtual {v1, v3}, Ljava/lang/String;->charAt(I)C\n" +
+            "    move-result v6\n\n" +
+            "    const/16 v8, 0x30\n" +
+            "    if-lt v6, v8, :cond_return\n\n" +
+            "    const/16 v8, 0x39\n" +
+            "    if-gt v6, v8, :cond_return\n\n" +
+            "    new-instance v4, Landroid/text/SpannableString;\n" +
+            "    invoke-direct {v4, v1}, Landroid/text/SpannableString;-><init>(Ljava/lang/CharSequence;)V\n\n" +
+            "    new-instance v7, Landroid/text/style/ForegroundColorSpan;\n" +
+            "    const v8, -0x10000\n" +
+            "    invoke-direct {v7, v8}, Landroid/text/style/ForegroundColorSpan;-><init>(I)V\n\n" +
+            "    add-int/lit8 v8, v3, 0x1\n" +
+            "    const/16 v6, 0x21\n\n" +
+            "    invoke-interface {v4, v7, v3, v8, v6}, Landroid/text/Spannable;->setSpan(Ljava/lang/Object;III)V\n\n" +
+            "    invoke-virtual {p0, v4}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V\n\n" +
+            "    :cond_return\n" +
+            "    return-void\n" +
+            ".end method";
 
         String invokeLine = "    invoke-virtual {p0}, Lcom/android/systemui/statusbar/views/MiuiClock;->applyRedHourOne()V";
 
@@ -392,19 +416,39 @@ public class Main {
             List<String> details = new ArrayList<>();
 
             if (!content.contains(".method public final applyRedHourOne()V")) {
-                content = content.stripTrailing() + "\n\n" + block + "\n";
+                content = content.replaceFirst("\\s+$", "") + "\n\n" + applyRedHourOneBlock + "\n";
                 modified = true;
                 details.add("applyRedHourOne() adicionado");
             }
 
-            content = injectClockHook(content,
+            Pattern utPattern = Pattern.compile(
                 "(^[ \\t]*\\.method public final updateTime\\(\\)V\\b[^\\r\\n]*\\r?\\n)(.*?)(^[ \\t]*\\.end method\\b)",
-                invokeLine, details, "updateTime()");
-            content = injectClockHook(content,
-                "(^[ \\t]*\\.method[^\\r\\n]*updateLightDarkTint\\$2\\b[^\\r\\n]*\\r?\\n)(.*?)(^[ \\t]*\\.end method\\b)",
-                invokeLine, details, "updateLightDarkTint$2()");
+                Pattern.MULTILINE | Pattern.DOTALL
+            );
+            Matcher utMatch = utPattern.matcher(content);
+            if (utMatch.find()) {
+                InjectResult ir = injectInMethodBody(utMatch.group(2), invokeLine);
+                if (ir.added > 0) {
+                    content = content.substring(0, utMatch.start(2)) + ir.body + content.substring(utMatch.end(2));
+                    modified = true;
+                    details.add("updateTime() atualizado (" + ir.added + ")");
+                }
+            }
 
-            if (!details.isEmpty()) modified = true;
+            Pattern tintPattern = Pattern.compile(
+                "(^[ \\t]*\\.method[^\\r\\n]*updateLightDarkTint\\$2\\b[^\\r\\n]*\\r?\\n)(.*?)(^[ \\t]*\\.end method\\b)",
+                Pattern.MULTILINE | Pattern.DOTALL
+            );
+            Matcher tintMatch = tintPattern.matcher(content);
+            if (tintMatch.find()) {
+                InjectResult ir = injectInMethodBody(tintMatch.group(2), invokeLine);
+                if (ir.added > 0) {
+                    content = content.substring(0, tintMatch.start(2)) + ir.body + content.substring(tintMatch.end(2));
+                    modified = true;
+                    details.add("updateLightDarkTint$2() atualizado (" + ir.added + ")");
+                }
+            }
+
             if (modified) {
                 writeUtf8(tgt, content);
                 recordPatch(tgt.getFileName().toString(), String.join(", ", details));
@@ -414,149 +458,223 @@ public class Main {
         }
     }
 
-    private String injectClockHook(String content, String regex, String invokeLine, List<String> details, String label) {
-        Pattern p = Pattern.compile(regex, Pattern.MULTILINE | Pattern.DOTALL);
-        Matcher m = p.matcher(content);
-        if (!m.find()) return content;
-        String body = m.group(2).replaceAll("\\r?\\n[ \\t]*invoke-virtual \\{p0\\}, Lcom/android/systemui/statusbar/views/MiuiClock;->applyRedHourOne\\(\\)V\\r?\\n", "\n");
-        String[] lines = body.split("(?<=\\n)");
+    private static class InjectResult {
+        String body;
+        int added;
+        InjectResult(String b, int a) { body = b; added = a; }
+    }
+
+    private InjectResult injectInMethodBody(String body, String invokeLine) {
+        body = body.replaceAll("\\r?\\n[ \\t]*invoke-virtual \\{p0\\}, Lcom/android/systemui/statusbar/views/MiuiClock;->applyRedHourOne\\(\\)V\\r?\\n", "\n");
+        List<String> lines = splitLinesKeepEnding(body);
         List<String> out = new ArrayList<>();
         int added = 0;
         for (String ln : lines) {
             if ("return-void".equals(ln.trim())) {
-                String prev = "";
-                for (int i = out.size() - 1; i >= 0; i--) {
-                    if (!out.get(i).trim().isEmpty()) { prev = out.get(i).trim(); break; }
+                String prevNonEmpty = "";
+                for (int p = out.size() - 1; p >= 0; p--) {
+                    if (!out.get(p).trim().isEmpty()) {
+                        prevNonEmpty = out.get(p).trim();
+                        break;
+                    }
                 }
-                if (!prev.equals(invokeLine.trim())) {
+                if (!prevNonEmpty.equals(invokeLine.trim())) {
                     out.add(invokeLine + "\n\n");
                     added++;
                 }
             }
             out.add(ln);
         }
-        if (added > 0) {
-            details.add(label + " atualizado (" + added + ")");
-            return content.substring(0, m.start(2)) + String.join("", out) + content.substring(m.end(2));
-        }
-        return content;
+        return new InjectResult(String.join("", out), added);
     }
 
+    // ==================== PATCH 16: FPS PROPS ====================
     private void applyFpsPropsPatch() throws IOException {
         Path fw = workDir.resolve("framework_unpacked");
+        if (!Files.isDirectory(fw)) {
+            recordSkip("framework.jar", "framework_unpacked nao encontrado");
+            return;
+        }
+
         Path srcSmali = findFpsSmali();
         if (srcSmali == null) {
             recordSkip("Phone_GamesPropsUtils.smali", "arquivo fonte nao encontrado");
             return;
         }
+
         List<Path> existingSmali = listSmaliDirs(fw);
-        Path targetRoot = fw.resolve("smali_classes6");
-        if (!Files.isDirectory(targetRoot)) {
-            targetRoot = existingSmali.isEmpty() ? Files.createDirectories(targetRoot) : existingSmali.get(existingSmali.size() - 1);
+        Path targetSmaliRoot = fw.resolve("smali_classes6");
+        if (!Files.exists(targetSmaliRoot)) {
+            if (!existingSmali.isEmpty()) {
+                targetSmaliRoot = existingSmali.get(existingSmali.size() - 1);
+            } else {
+                Files.createDirectories(targetSmaliRoot);
+            }
         }
-        Path destDir = targetRoot.resolve("com/android/internal/util/bg");
+
+        Path destDir = targetSmaliRoot.resolve("com/android/internal/util/bg");
         Files.createDirectories(destDir);
+        Path destSmali = destDir.resolve("GamesPropsUtils.smali");
+
         String content = readUtf8(srcSmali).replace(
             "Lcom/android/internal/util/bg/Phone_GamesPropsUtils;",
             "Lcom/android/internal/util/bg/GamesPropsUtils;"
         );
-        writeUtf8(destDir.resolve("GamesPropsUtils.smali"), content);
-        recordPatch("GamesPropsUtils.smali", "importado para " + targetRoot.getFileName());
+        writeUtf8(destSmali, content);
+        recordPatch(
+            "GamesPropsUtils.smali",
+            "importado de " + srcSmali.getFileName() + " para " + targetSmaliRoot.getFileName() + "/com/android/internal/util/bg/"
+        );
 
-        List<Path> threads = findByName(fw, "ActivityThread.smali");
-        if (threads.isEmpty()) {
+        List<Path> activityThreads = findFilesByName(fw, "ActivityThread.smali");
+        if (activityThreads.isEmpty()) {
             recordSkip("ActivityThread.smali", "nao encontrado em framework_unpacked");
             return;
         }
-        String createCtx = "invoke-static {v1, v0}, Landroid/app/ContextImpl;->createAppContext(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;";
-        for (Path at : threads) {
-            List<String> lines = Files.readAllLines(at, StandardCharsets.UTF_8);
+
+        String createCtxLine = "invoke-static {v1, v0}, Landroid/app/ContextImpl;->createAppContext(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;";
+
+        for (Path at : activityThreads) {
+            List<String> lines = splitLinesKeepEnding(readUtf8(at));
             List<String> out = new ArrayList<>();
             int changed = 0;
-            for (int i = 0; i < lines.size(); i++) {
-                String ln = lines.get(i);
-                out.add(ln);
-                if (ln.trim().equals(createCtx)) {
+            int i = 0;
+
+            while (i < lines.size()) {
+                String line = lines.get(i);
+                out.add(line);
+
+                if (createCtxLine.equals(line.trim())) {
                     int j = i + 1;
                     List<String> blanks = new ArrayList<>();
-                    while (j < lines.size() && lines.get(j).trim().isEmpty()) { blanks.add(lines.get(j)); j++; }
+                    while (j < lines.size() && lines.get(j).trim().isEmpty()) {
+                        blanks.add(lines.get(j));
+                        j++;
+                    }
                     if (j < lines.size() && lines.get(j).trim().startsWith("move-result-object ")) {
                         String[] parts = lines.get(j).trim().split("\\s+");
                         String reg = parts[parts.length - 1];
-                        String call = "invoke-static {" + reg + "}, Lcom/android/internal/util/bg/GamesPropsUtils;->setProps(Landroid/content/Context;)V";
+                        String setPropsLine = "invoke-static {" + reg + "}, Lcom/android/internal/util/bg/GamesPropsUtils;->setProps(Landroid/content/Context;)V";
                         out.addAll(blanks);
                         out.add(lines.get(j));
+
                         int k = j + 1;
-                        while (k < lines.size() && lines.get(k).trim().isEmpty()) k++;
-                        if (!(k < lines.size() && lines.get(k).trim().equals(call))) {
-                            out.add("");
-                            out.add("    " + call);
+                        while (k < lines.size() && lines.get(k).trim().isEmpty()) {
+                            k++;
+                        }
+                        boolean alreadyPresent = k < lines.size() && lines.get(k).trim().equals(setPropsLine);
+                        if (!alreadyPresent) {
+                            out.add("\n");
+                            out.add("    " + setPropsLine + "\n");
                             changed++;
                         }
-                        i = j;
+                        i = j + 1;
+                        continue;
                     }
                 }
+                i++;
             }
+
             if (changed > 0) {
-                writeUtf8(at, String.join("\n", out) + "\n");
-                recordPatch(at.getFileName().toString(), "GamesPropsUtils.setProps injetado (" + changed + ")");
+                writeUtf8(at, String.join("", out));
+                recordPatch(at.getFileName().toString(), "GamesPropsUtils.setProps injetado (" + changed + " ocorrencia(s))");
             } else {
-                recordSkip(at.getFileName().toString(), "sequencia createAppContext nao encontrada");
+                recordSkip(at.getFileName().toString(), "sequencia createAppContext + move-result-object nao encontrada");
             }
         }
     }
 
+    // ==================== PATCH 15: ANDROID SYSTEM FIX ====================
     private void applyAndroidSystemFix() throws IOException {
         Path sv = workDir.resolve("services_unpacked");
-        List<Path> targets = findByName(sv, "ActivityTaskManagerService$LocalService.smali");
+        if (!Files.isDirectory(sv)) {
+            recordSkip("ActivityTaskManagerService$LocalService.smali", "services_unpacked nao encontrado");
+            return;
+        }
+        List<Path> targets = findFilesByName(sv, "ActivityTaskManagerService$LocalService.smali");
         if (targets.isEmpty()) {
             recordSkip("ActivityTaskManagerService$LocalService.smali", "nao encontrado em services.jar");
             return;
         }
+
         String targetCall = "Landroid/os/Build;->isBuildConsistent()Z";
+
         for (Path tgt : targets) {
-            List<String> lines = Files.readAllLines(tgt, StandardCharsets.UTF_8);
+            List<String> lines = splitLinesKeepEnding(readUtf8(tgt));
             List<String> out = new ArrayList<>();
             int changed = 0;
-            for (int i = 0; i < lines.size(); i++) {
-                String ln = lines.get(i);
-                out.add(ln);
-                if (ln.contains(targetCall)) {
+            int i = 0;
+
+            while (i < lines.size()) {
+                String line = lines.get(i);
+                out.add(line);
+
+                if (line.trim().contains(targetCall)) {
                     int j = i + 1;
-                    while (j < lines.size() && lines.get(j).trim().isEmpty()) { out.add(lines.get(j)); j++; }
-                    if (j < lines.size() && lines.get(j).trim().startsWith("move-result")) {
-                        String move = lines.get(j);
-                        String[] parts = move.trim().split("\\s+");
-                        String reg = parts.length >= 2 ? parts[1] : "v2";
-                        out.add(move);
-                        int k = j + 1;
-                        String nextNonEmpty = null;
-                        while (k < lines.size()) {
-                            if (!lines.get(k).trim().isEmpty()) { nextNonEmpty = lines.get(k).trim(); break; }
-                            k++;
+                    while (j < lines.size() && lines.get(j).trim().isEmpty()) {
+                        out.add(lines.get(j));
+                        j++;
+                    }
+                    if (j < lines.size()) {
+                        String moveLine = lines.get(j);
+                        String moveStripped = moveLine.trim();
+                        if (moveStripped.startsWith("move-result")) {
+                            String[] parts = moveStripped.split("\\s+");
+                            String reg = parts.length >= 2 ? parts[1] : "v2";
+                            out.add(moveLine);
+
+                            int k = j + 1;
+                            String nextNonEmpty = null;
+                            while (k < lines.size()) {
+                                if (!lines.get(k).trim().isEmpty()) {
+                                    nextNonEmpty = lines.get(k).trim();
+                                    break;
+                                }
+                                k++;
+                            }
+                            String expectedConst = "const/4 " + reg + ", 0x1";
+                            if (!expectedConst.equals(nextNonEmpty)) {
+                                if (k < lines.size() && lines.get(k).trim().isEmpty()) {
+                                    out.add("\n");
+                                }
+                                out.add("    " + expectedConst + "\n");
+                                changed++;
+                            }
+                            i = j + 1;
+                            continue;
                         }
-                        String expected = "const/4 " + reg + ", 0x1";
-                        if (!expected.equals(nextNonEmpty)) {
-                            out.add("    " + expected);
-                            changed++;
-                        }
-                        i = j;
                     }
                 }
+                i++;
             }
+
             if (changed > 0) {
-                writeUtf8(tgt, String.join("\n", out) + "\n");
-                recordPatch(tgt.getFileName().toString(), "isBuildConsistent ajustado (" + changed + ")");
+                writeUtf8(tgt, String.join("", out));
+                recordPatch(tgt.getFileName().toString(), "isBuildConsistent ajustado (" + changed + " ocorrencia(s))");
             } else {
                 recordSkip(tgt.getFileName().toString(), "padrao isBuildConsistent nao alterado");
             }
         }
     }
 
+    // ==================== PATCH 14: DSV A16 / A17 ====================
+    private Path findOne(List<Path> roots, String filename) {
+        for (Path root : roots) {
+            if (!Files.isDirectory(root)) continue;
+            List<Path> found = findFilesByName(root, filename);
+            if (!found.isEmpty()) return found.get(0);
+        }
+        return null;
+    }
+
     private void applyDsvA16() throws IOException {
-        List<Path> fwSmali = listSmaliDirs(workDir.resolve("framework_unpacked"));
-        List<Path> svSmali = listSmaliDirs(workDir.resolve("services_unpacked"));
-        List<Path> miSmali = listSmaliDirs(workDir.resolve("miui_services_unpacked"));
+        Path fw = workDir.resolve("framework_unpacked");
+        Path sv = workDir.resolve("services_unpacked");
+        Path mi = workDir.resolve("miui_services_unpacked");
+
+        List<Path> fwSmali = listSmaliDirs(fw);
+        List<Path> svSmali = listSmaliDirs(sv);
+        List<Path> miSmali = listSmaliDirs(mi);
 
         if (!fwSmali.isEmpty()) {
             patchPackageParser(fwSmali);
@@ -574,482 +692,751 @@ public class Main {
         }
     }
 
-    private void patchPackageParser(List<Path> roots) throws IOException {
-        Path tgt = findFirstByName(roots, "PackageParser.smali");
-        if (tgt == null) { recordSkip("PackageParser.smali", "nao encontrado"); return; }
-        List<String> lines = Files.readAllLines(tgt, StandardCharsets.UTF_8);
-        List<String> out = new ArrayList<>();
-        boolean inCollect = false, inCommon = false;
-        int changed = 0;
-        for (String ln : lines) {
-            String s = ln.trim();
-            if (s.startsWith(".method") && s.contains("collectCertificates(") && s.endsWith("Z)V")) inCollect = true;
-            else if (inCollect && s.startsWith(".end method")) inCollect = false;
-            if (inCollect && s.contains("if-eqz p2")) { out.add("    const/4 v1, 0x1"); changed++; }
+    private void patchPackageParser(List<Path> smaliRoots) throws IOException {
+        Path tgt = findOne(smaliRoots, "PackageParser.smali");
+        if (tgt == null) {
+            recordSkip("PackageParser.smali", "nao encontrado");
+        } else {
+            List<String> lines = splitLinesKeepEnding(readUtf8(tgt));
+            List<String> out = new ArrayList<>();
+            boolean inCollect = false, inCommon = false;
+            int changed = 0;
 
-            if (s.startsWith(".method") && s.contains("parseBaseApkCommon(")) inCommon = true;
-            else if (inCommon && s.startsWith(".end method")) inCommon = false;
-            if (inCommon && s.contains("if-nez v14")) { out.add("    const/4 v14, 0x1"); changed++; }
-            out.add(ln);
+            for (String line : lines) {
+                String s = line.trim();
+                if (s.startsWith(".method") && s.contains("collectCertificates(") && s.endsWith("Z)V")) {
+                    inCollect = true;
+                } else if (inCollect && s.startsWith(".end method")) {
+                    inCollect = false;
+                }
+                if (inCollect && s.contains("if-eqz p2")) {
+                    out.add("    const/4 v1, 0x1\n");
+                    changed++;
+                }
+
+                if (s.startsWith(".method") && s.contains("parseBaseApkCommon(")) {
+                    inCommon = true;
+                } else if (inCommon && s.startsWith(".end method")) {
+                    inCommon = false;
+                }
+                if (inCommon && s.contains("if-nez v14")) {
+                    out.add("    const/4 v14, 0x1\n");
+                    changed++;
+                }
+                out.add(line);
+            }
+            if (changed > 0) {
+                writeUtf8(tgt, String.join("", out));
+                recordPatch(tgt.getFileName().toString(), changed + " desvio(s) ajustado(s)");
+            } else {
+                recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+            }
         }
-        if (changed > 0) { writeUtf8(tgt, String.join("\n", out) + "\n"); recordPatch(tgt.getFileName().toString(), changed + " desvio(s)"); }
-        else recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
 
-        Path tgt2 = findFirstByName(roots, "PackageParser$PackageParserException.smali");
+        Path tgt2 = findOne(smaliRoots, "PackageParser$PackageParserException.smali");
         if (tgt2 != null) {
-            List<String> l2 = Files.readAllLines(tgt2, StandardCharsets.UTF_8);
-            List<String> o2 = new ArrayList<>();
-            int c2 = 0;
-            for (String ln : l2) {
-                o2.add(ln);
-                if (ln.contains("iput p1, p0, Landroid/content/pm/PackageParser$PackageParserException;->error:I")) {
-                    o2.add("    const/4 p1, 0x0"); c2++;
+            List<String> lines = splitLinesKeepEnding(readUtf8(tgt2));
+            List<String> out = new ArrayList<>();
+            int changed2 = 0;
+            for (String line : lines) {
+                out.add(line);
+                if (line.contains("iput p1, p0, Landroid/content/pm/PackageParser$PackageParserException;->error:I")) {
+                    out.add("    const/4 p1, 0x0\n");
+                    changed2++;
                 }
             }
-            if (c2 > 0) { writeUtf8(tgt2, String.join("\n", o2) + "\n"); recordPatch(tgt2.getFileName().toString(), c2 + " erro(s)"); }
-            else recordSkip(tgt2.getFileName().toString(), "sem padrao correspondente");
+            if (changed2 > 0) {
+                writeUtf8(tgt2, String.join("", out));
+                recordPatch(tgt2.getFileName().toString(), changed2 + " erro(s) zerado(s)");
+            } else {
+                recordSkip(tgt2.getFileName().toString(), "sem padrao correspondente");
+            }
         }
 
         for (String fn : Arrays.asList("PackageParser$SigningDetails.smali", "SigningDetails.smali")) {
-            Path tgt3 = findFirstByName(roots, fn);
+            Path tgt3 = findOne(smaliRoots, fn);
             if (tgt3 == null) continue;
-            String txt = readUtf8(tgt3), orig = txt;
-            txt = txt.replaceAll("(?s)(\\.method[^\\n]*checkCapability[^\\n]*\\n).*?(\\.end method)", "$1    .registers 3\n    const/4 p0, 0x1\n    return p0\n$2");
-            txt = txt.replaceAll("(?s)(\\.method[^\\n]*hasAncestorOrSelf[^\\n]*\\n).*?(\\.end method)", "$1    .registers 2\n    const/4 p0, 0x1\n    return p0\n$2");
-            if (!txt.equals(orig)) { writeUtf8(tgt3, txt); recordPatch(tgt3.getFileName().toString(), "capabilities ajustadas"); }
-            else recordSkip(tgt3.getFileName().toString(), "sem padrao correspondente");
+            String orig = readUtf8(tgt3);
+            String txt = orig.replaceAll(
+                "(?s)(\\.method[^\\n]*checkCapability[^\\n]*\\n)(.*?)(\\.end method)",
+                "$1    .registers 3\n    const/4 p0, 0x1\n    return p0\n$3"
+            );
+            txt = txt.replaceAll(
+                "(?s)(\\.method[^\\n]*hasAncestorOrSelf[^\\n]*\\n)(.*?)(\\.end method)",
+                "$1    .registers 2\n    const/4 p0, 0x1\n    return p0\n$3"
+            );
+            if (!txt.equals(orig)) {
+                writeUtf8(tgt3, txt);
+                recordPatch(tgt3.getFileName().toString(), "capabilities ajustadas");
+            } else {
+                recordSkip(tgt3.getFileName().toString(), "sem padrao correspondente");
+            }
         }
     }
 
-    private void patchV2Verifier(List<Path> roots) throws IOException {
-        Path tgt = findFirstByName(roots, "ApkSignatureSchemeV2Verifier.smali");
-        if (tgt == null) { recordSkip("ApkSignatureSchemeV2Verifier.smali", "nao encontrado"); return; }
-        List<String> lines = Files.readAllLines(tgt, StandardCharsets.UTF_8);
+    private void patchV2Verifier(List<Path> smaliRoots) throws IOException {
+        Path tgt = findOne(smaliRoots, "ApkSignatureSchemeV2Verifier.smali");
+        if (tgt == null) {
+            recordSkip("ApkSignatureSchemeV2Verifier.smali", "nao encontrado");
+            return;
+        }
+        List<String> lines = splitLinesKeepEnding(readUtf8(tgt));
+        List<String> out = new ArrayList<>();
         boolean inM = false;
-        int lastIdx = -1;
-        for (int i = 0; i < lines.size(); i++) {
-            String s = lines.get(i).trim();
-            if (s.startsWith(".method") && s.contains("verifySigner(Ljava/nio/ByteBuffer;Ljava/util/Map;Ljava/security/cert/CertificateFactory;)")) inM = true;
-            else if (inM && s.startsWith(".end method")) inM = false;
-            if (inM && "move-result v0".equals(s)) lastIdx = i;
+        List<Integer> idxs = new ArrayList<>();
+        for (String line : lines) {
+            String s = line.trim();
+            if (s.startsWith(".method") && s.contains("verifySigner(Ljava/nio/ByteBuffer;Ljava/util/Map;Ljava/security/cert/CertificateFactory;)")) {
+                inM = true;
+            } else if (inM && s.startsWith(".end method")) {
+                inM = false;
+            }
+            if (inM && "move-result v0".equals(s)) {
+                idxs.add(out.size());
+            }
+            out.add(line);
         }
-        if (lastIdx >= 0) {
-            lines.set(lastIdx, "    const/4 v0, 0x1");
-            writeUtf8(tgt, String.join("\n", lines) + "\n");
+        if (!idxs.isEmpty()) {
+            out.set(idxs.get(idxs.size() - 1), "    const/4 v0, 0x1\n");
+            writeUtf8(tgt, String.join("", out));
             recordPatch(tgt.getFileName().toString(), "signer v2 forcado");
-        } else recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        } else {
+            recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        }
     }
 
-    private void patchV3Verifier(List<Path> roots) throws IOException {
-        Path tgt = findFirstByName(roots, "ApkSignatureSchemeV3Verifier.smali");
-        if (tgt == null) { recordSkip("ApkSignatureSchemeV3Verifier.smali", "nao encontrado"); return; }
-        List<String> lines = Files.readAllLines(tgt, StandardCharsets.UTF_8);
+    private void patchV3Verifier(List<Path> smaliRoots) throws IOException {
+        Path tgt = findOne(smaliRoots, "ApkSignatureSchemeV3Verifier.smali");
+        if (tgt == null) {
+            recordSkip("ApkSignatureSchemeV3Verifier.smali", "nao encontrado");
+            return;
+        }
+        List<String> lines = splitLinesKeepEnding(readUtf8(tgt));
         List<String> out = new ArrayList<>();
         boolean inM = false, changed = false;
-        for (String ln : lines) {
-            String s = ln.trim();
-            if (s.startsWith(".method") && s.contains("verifySigner(Ljava/nio/ByteBuffer;Ljava/util/Map;Ljava/security/cert/CertificateFactory;)")) inM = true;
-            else if (inM && s.startsWith(".end method")) inM = false;
+        for (String line : lines) {
+            String s = line.trim();
+            if (s.startsWith(".method") && s.contains("verifySigner(Ljava/nio/ByteBuffer;Ljava/util/Map;Ljava/security/cert/CertificateFactory;)")) {
+                inM = true;
+            } else if (inM && s.startsWith(".end method")) {
+                inM = false;
+            }
             if (inM && "move-result v0".equals(s)) {
                 int k = out.size() - 1;
                 while (k >= 0 && out.get(k).trim().isEmpty()) k--;
-                if (k >= 0 && out.get(k).trim().equals("invoke-static {v9, v3}, Ljava/security/MessageDigest;->isEqual([B[B)Z")) {
-                    out.add("    const/4 v0, 0x1"); changed = true; continue;
+                if (k >= 0 && "invoke-static {v9, v3}, Ljava/security/MessageDigest;->isEqual([B[B)Z".equals(out.get(k).trim())) {
+                    out.add("    const/4 v0, 0x1\n");
+                    changed = true;
+                    continue;
                 }
             }
-            out.add(ln);
+            out.add(line);
         }
-        if (changed) { writeUtf8(tgt, String.join("\n", out) + "\n"); recordPatch(tgt.getFileName().toString(), "signer v3 forcado"); }
-        else recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        if (changed) {
+            writeUtf8(tgt, String.join("", out));
+            recordPatch(tgt.getFileName().toString(), "signer v3 forcado");
+        } else {
+            recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        }
     }
 
-    private void patchApkSignatureVerifier(List<Path> roots) throws IOException {
-        Path tgt = findFirstByName(roots, "ApkSignatureVerifier.smali");
-        if (tgt == null) { recordSkip("ApkSignatureVerifier.smali", "nao encontrado"); return; }
-        List<String> lines = Files.readAllLines(tgt, StandardCharsets.UTF_8);
+    private void patchApkSignatureVerifier(List<Path> smaliRoots) throws IOException {
+        Path tgt = findOne(smaliRoots, "ApkSignatureVerifier.smali");
+        if (tgt == null) {
+            recordSkip("ApkSignatureVerifier.smali", "nao encontrado");
+            return;
+        }
+        List<String> lines = splitLinesKeepEnding(readUtf8(tgt));
         List<String> out = new ArrayList<>();
         boolean inM = false, changed = false;
-        for (String ln : lines) {
-            String s = ln.trim();
+        for (String line : lines) {
+            String s = line.trim();
             if (s.startsWith(".method") && s.contains("getMinimumSignatureSchemeVersionForTargetSdk")) {
-                inM = true; out.add(ln); out.add("    .registers 1"); out.add("    const/4 v0, 0x0"); out.add("    return v0"); changed = true; continue;
+                inM = true;
+                out.add(line);
+                out.add("    .registers 1\n");
+                out.add("    const/4 v0, 0x0\n");
+                out.add("    return v0\n");
+                changed = true;
+                continue;
+            } else if (inM && s.startsWith(".end method")) {
+                out.add(line);
+                inM = false;
+                continue;
+            } else if (inM) {
+                continue;
             }
-            if (inM && s.startsWith(".end method")) { out.add(ln); inM = false; continue; }
-            if (inM) continue;
-            if (s.startsWith("invoke-static {p0, p1, p3}, Landroid/util/apk/ApkSignatureVerifier;->verifyV1Signature(")) {
-                out.add("    const p3, 0x0"); changed = true;
+            if (s.contains("invoke-static {p0, p1, p3}, Landroid/util/apk/ApkSignatureVerifier;->verifyV1Signature(")) {
+                out.add("    const p3, 0x0\n");
+                changed = true;
             }
-            out.add(ln);
+            out.add(line);
         }
-        if (changed) { writeUtf8(tgt, String.join("\n", out) + "\n"); recordPatch(tgt.getFileName().toString(), "min scheme e v1"); }
-        else recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        if (changed) {
+            writeUtf8(tgt, String.join("", out));
+            recordPatch(tgt.getFileName().toString(), "min scheme e v1 ajustados");
+        } else {
+            recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        }
     }
 
-    private void patchApkSigningBlockUtils(List<Path> roots) throws IOException {
-        Path tgt = findFirstByName(roots, "ApkSigningBlockUtils.smali");
-        if (tgt == null) { recordSkip("ApkSigningBlockUtils.smali", "nao encontrado"); return; }
-        List<String> lines = Files.readAllLines(tgt, StandardCharsets.UTF_8);
+    private void patchApkSigningBlockUtils(List<Path> smaliRoots) throws IOException {
+        Path tgt = findOne(smaliRoots, "ApkSigningBlockUtils.smali");
+        if (tgt == null) {
+            recordSkip("ApkSigningBlockUtils.smali", "nao encontrado");
+            return;
+        }
+        List<String> lines = splitLinesKeepEnding(readUtf8(tgt));
         List<String> out = new ArrayList<>();
         boolean inM = false, changed = false;
-        for (String ln : lines) {
-            String s = ln.trim();
-            if (s.startsWith(".method") && s.contains("verifyIntegrityFor1MbChunkBasedAlgorithm")) inM = true;
-            else if (inM && s.startsWith(".end method")) inM = false;
-            if (inM && "move-result v7".equals(s)) { out.add("    const/4 v7, 0x1"); changed = true; continue; }
-            out.add(ln);
+        for (String line : lines) {
+            String s = line.trim();
+            if (s.startsWith(".method") && s.contains("verifyIntegrityFor1MbChunkBasedAlgorithm")) {
+                inM = true;
+            } else if (inM && s.startsWith(".end method")) {
+                inM = false;
+            }
+            if (inM && "move-result v7".equals(s)) {
+                out.add("    const/4 v7, 0x1\n");
+                changed = true;
+                continue;
+            }
+            out.add(line);
         }
-        if (changed) { writeUtf8(tgt, String.join("\n", out) + "\n"); recordPatch(tgt.getFileName().toString(), "integridade 1Mb"); }
-        else recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        if (changed) {
+            writeUtf8(tgt, String.join("", out));
+            recordPatch(tgt.getFileName().toString(), "integridade 1Mb ajustada");
+        } else {
+            recordSkip(tgt.getFileName().toString(), "sem padrao correspondente");
+        }
     }
 
-    private void patchStrictJar(List<Path> roots) throws IOException {
-        Path v = findFirstByName(roots, "StrictJarVerifier.smali");
+    private void patchStrictJar(List<Path> smaliRoots) throws IOException {
+        Path v = findOne(smaliRoots, "StrictJarVerifier.smali");
         if (v != null) {
-            List<String> lines = Files.readAllLines(v, StandardCharsets.UTF_8);
+            List<String> lines = splitLinesKeepEnding(readUtf8(v));
+            List<String> out = new ArrayList<>();
+            boolean inM = false, changed = false;
+            for (String line : lines) {
+                String s = line.trim();
+                if (s.startsWith(".method") && s.contains("verifyMessageDigest")) {
+                    inM = true;
+                    out.add(line);
+                    out.add("    .registers 2\n");
+                    out.add("    const/4 v0, 0x1\n");
+                    out.add("    return v0\n");
+                    changed = true;
+                    continue;
+                }
+                if (inM && s.startsWith(".end method")) {
+                    out.add(line);
+                    inM = false;
+                    continue;
+                }
+                if (inM) continue;
+                out.add(line);
+            }
+            if (changed) {
+                writeUtf8(v, String.join("", out));
+                recordPatch(v.getFileName().toString(), "digest liberado");
+            } else {
+                recordSkip(v.getFileName().toString(), "sem padrao correspondente");
+            }
+        }
+
+        Path f = findOne(smaliRoots, "StrictJarFile.smali");
+        if (f != null) {
+            List<String> lines = splitLinesKeepEnding(readUtf8(f));
+            List<String> out = new ArrayList<>();
+            boolean inM = false;
+            int changed = 0;
+            for (String line : lines) {
+                String s = line.trim();
+                if (s.startsWith(".method") && s.contains("<init>(Ljava/lang/String;Ljava/io/FileDescriptor;ZZ)V")) {
+                    inM = true;
+                } else if (inM && s.startsWith(".end method")) {
+                    inM = false;
+                }
+                if (inM && ("if-eqz v6, :cond_56".equals(s) || ":cond_56".equals(s))) {
+                    changed++;
+                    continue;
+                }
+                out.add(line);
+            }
+            if (changed > 0) {
+                writeUtf8(f, String.join("", out));
+                recordPatch(f.getFileName().toString(), changed + " linha(s) removida(s)");
+            } else {
+                recordSkip(f.getFileName().toString(), "sem padrao correspondente");
+            }
+        }
+
+        Path parsingFile = findOne(smaliRoots, "ParsingPackageUtils.smali");
+        if (parsingFile != null) {
+            List<String> lines = splitLinesKeepEnding(readUtf8(parsingFile));
+            List<String> out = new ArrayList<>();
+            boolean inMethod = false, inParseSharedUser = false, foundIfEqz = false, changed = false;
+            for (String line : lines) {
+                String s = line.trim();
+                if (s.startsWith(".method") && s.contains("parseSharedUser")) {
+                    inMethod = true;
+                    inParseSharedUser = true;
+                    out.add(line);
+                    continue;
+                }
+                if (inMethod && s.startsWith(".end method")) {
+                    inMethod = false;
+                    inParseSharedUser = false;
+                    foundIfEqz = false;
+                    out.add(line);
+                    continue;
+                }
+                if (inParseSharedUser && "if-eqz v4".equals(s) && !foundIfEqz) {
+                    foundIfEqz = true;
+                    changed = true;
+                    out.add("    const/4 v4, 0x0\n");
+                    out.add(line);
+                    continue;
+                }
+                out.add(line);
+            }
+            if (changed) {
+                writeUtf8(parsingFile, String.join("", out));
+                recordPatch(parsingFile.getFileName().toString(), "parseSharedUser ajustado");
+            } else {
+                recordSkip(parsingFile.getFileName().toString(), "sem padrao correspondente");
+            }
+        }
+    }
+
+    private void patchServices(List<Path> smaliRoots) throws IOException {
+        Path f1 = findOne(smaliRoots, "PackageManagerServiceUtils.smali");
+        if (f1 != null) {
+            List<String> lines = splitLinesKeepEnding(readUtf8(f1));
             List<String> out = new ArrayList<>();
             boolean inM = false, changed = false;
             for (String ln : lines) {
                 String s = ln.trim();
-                if (s.startsWith(".method") && s.contains("verifyMessageDigest")) {
-                    inM = true; out.add(ln); out.add("    .registers 2"); out.add("    const/4 v0, 0x1"); out.add("    return v0"); changed = true; continue;
+                if (s.startsWith(".method") && s.contains("checkDowngrade")) {
+                    inM = true;
+                    out.add(ln);
+                    out.add("    .locals 0\n    return-void\n");
+                    changed = true;
+                    continue;
                 }
-                if (inM && s.startsWith(".end method")) { out.add(ln); inM = false; continue; }
+                if (inM && s.startsWith(".end method")) {
+                    out.add(ln);
+                    inM = false;
+                    continue;
+                }
                 if (inM) continue;
                 out.add(ln);
             }
-            if (changed) { writeUtf8(v, String.join("\n", out) + "\n"); recordPatch(v.getFileName().toString(), "digest liberado"); }
-            else recordSkip(v.getFileName().toString(), "sem padrao correspondente");
+            if (changed) {
+                writeUtf8(f1, String.join("", out));
+                recordPatch(f1.getFileName().toString(), "checkDowngrade neutralizado");
+            } else {
+                recordSkip(f1.getFileName().toString(), "sem padrao correspondente");
+            }
         }
 
-        Path f = findFirstByName(roots, "StrictJarFile.smali");
-        if (f != null) {
-            List<String> lines = Files.readAllLines(f, StandardCharsets.UTF_8);
+        Path f2 = findOne(smaliRoots, "KeySetManagerService.smali");
+        if (f2 != null) {
+            List<String> lines = splitLinesKeepEnding(readUtf8(f2));
             List<String> out = new ArrayList<>();
-            boolean inM = false;
-            int changed = 0;
+            boolean inM = false, changed = false;
             for (String ln : lines) {
                 String s = ln.trim();
-                if (s.startsWith(".method") && s.contains("<init>(Ljava/lang/String;Ljava/io/FileDescriptor;ZZ)V")) inM = true;
-                else if (inM && s.startsWith(".end method")) inM = false;
-                if (inM && ("if-eqz v6, :cond_56".equals(s) || ":cond_56".equals(s))) { changed++; continue; }
+                if (s.startsWith(".method") && s.contains("shouldCheckUpgradeKeySetLocked")) {
+                    inM = true;
+                    out.add(ln);
+                    out.add("    .locals 1\n    const/4 v0, 0x0\n    return v0\n");
+                    changed = true;
+                    continue;
+                }
+                if (inM && s.startsWith(".end method")) {
+                    out.add(ln);
+                    inM = false;
+                    continue;
+                }
+                if (inM) continue;
                 out.add(ln);
             }
-            if (changed > 0) { writeUtf8(f, String.join("\n", out) + "\n"); recordPatch(f.getFileName().toString(), changed + " linha(s)"); }
-            else recordSkip(f.getFileName().toString(), "sem padrao correspondente");
-        }
-
-        Path p = findFirstByName(roots, "ParsingPackageUtils.smali");
-        if (p != null) {
-            List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
-            List<String> out = new ArrayList<>();
-            boolean inM = false, found = false, changed = false;
-            for (String ln : lines) {
-                String s = ln.trim();
-                if (s.startsWith(".method") && s.contains("parseSharedUser")) inM = true;
-                else if (inM && s.startsWith(".end method")) { inM = false; found = false; }
-                if (inM && "if-eqz v4".equals(s) && !found) { found = true; changed = true; out.add("    const/4 v4, 0x0"); }
-                out.add(ln);
+            if (changed) {
+                writeUtf8(f2, String.join("", out));
+                recordPatch(f2.getFileName().toString(), "shouldCheckUpgradeKeySetLocked -> false");
+            } else {
+                recordSkip(f2.getFileName().toString(), "sem padrao correspondente");
             }
-            if (changed) { writeUtf8(p, String.join("\n", out) + "\n"); recordPatch(p.getFileName().toString(), "parseSharedUser"); }
-            else recordSkip(p.getFileName().toString(), "sem padrao correspondente");
         }
-    }
 
-    private void patchServices(List<Path> roots) throws IOException {
-        Path f1 = findFirstByName(roots, "PackageManagerServiceUtils.smali");
-        if (f1 != null) replaceMethodBody(f1, "checkDowngrade", "    .locals 0\n    return-void\n", "checkDowngrade neutralizado");
-
-        Path f2 = findFirstByName(roots, "KeySetManagerService.smali");
-        if (f2 != null) replaceMethodBody(f2, "shouldCheckUpgradeKeySetLocked", "    .locals 1\n    const/4 v0, 0x0\n    return v0\n", "shouldCheckUpgradeKeySetLocked -> false");
-
-        Path f3 = findFirstByName(roots, "InstallPackageHelper.smali");
+        Path f3 = findOne(smaliRoots, "InstallPackageHelper.smali");
         if (f3 != null) {
-            List<String> lines = Files.readAllLines(f3, StandardCharsets.UTF_8);
+            List<String> lines = splitLinesKeepEnding(readUtf8(f3));
             List<String> out = new ArrayList<>();
             int changed = 0;
             for (int i = 0; i < lines.size(); i++) {
                 String ln = lines.get(i);
-                if (ln.trim().contains("if-eqz v12")) {
+                String s = ln.trim();
+                if (s.contains("if-eqz v12")) {
                     int j = i + 1;
                     while (j < lines.size() && lines.get(j).trim().isEmpty()) j++;
-                    if (j < lines.size() && lines.get(j).trim().equals("invoke-interface {p1}, Lcom/android/server/pm/pkg/AndroidPackage;->isLeavingSharedUser()Z")) {
-                        out.add("    const/4 v0, 0x1"); changed++;
+                    if (j < lines.size() && "invoke-interface {p1}, Lcom/android/server/pm/pkg/AndroidPackage;->isLeavingSharedUser()Z".equals(lines.get(j).trim())) {
+                        out.add("    const/4 v0, 0x1\n");
+                        changed++;
                     }
                 }
                 out.add(ln);
             }
-            if (changed > 0) { writeUtf8(f3, String.join("\n", out) + "\n"); recordPatch(f3.getFileName().toString(), changed + " checagem(ns)"); }
-            else recordSkip(f3.getFileName().toString(), "sem padrao correspondente");
+            if (changed > 0) {
+                writeUtf8(f3, String.join("", out));
+                recordPatch(f3.getFileName().toString(), changed + " checagem(ns) ajustada(s)");
+            } else {
+                recordSkip(f3.getFileName().toString(), "sem padrao correspondente");
+            }
         }
 
-        Path f4 = findFirstByName(roots, "ReconcilePackageUtils.smali");
+        Path f4 = findOne(smaliRoots, "ReconcilePackageUtils.smali");
         if (f4 != null) {
             String txt = readUtf8(f4);
-            String upd = txt.replaceFirst("const/4 v0, 0x0", "const/4 v0, 0x1");
-            if (!upd.equals(txt)) { writeUtf8(f4, upd); recordPatch(f4.getFileName().toString(), "reconcile ajustado"); }
-            else recordSkip(f4.getFileName().toString(), "sem padrao correspondente");
+            int idx = txt.indexOf("const/4 v0, 0x0");
+            if (idx >= 0) {
+                String updated = txt.substring(0, idx) + "const/4 v0, 0x1" + txt.substring(idx + "const/4 v0, 0x0".length());
+                writeUtf8(f4, updated);
+                recordPatch(f4.getFileName().toString(), "reconcile ajustado");
+            } else {
+                recordSkip(f4.getFileName().toString(), "sem padrao correspondente");
+            }
         }
     }
 
-    private void patchMiuiPmsImpl(List<Path> roots) throws IOException {
-        Path f = findFirstByName(roots, "PackageManagerServiceImpl.smali");
-        if (f == null) { recordSkip("PackageManagerServiceImpl.smali", "miui nao encontrado"); return; }
-        List<String> lines = Files.readAllLines(f, StandardCharsets.UTF_8);
+    private void patchMiuiPmsImpl(List<Path> smaliRoots) throws IOException {
+        Path f = findOne(smaliRoots, "PackageManagerServiceImpl.smali");
+        if (f == null) {
+            recordSkip("PackageManagerServiceImpl.smali", "miui nao encontrado");
+            return;
+        }
+        List<String> lines = splitLinesKeepEnding(readUtf8(f));
         List<String> out = new ArrayList<>();
         boolean inM = false, changed = false;
         for (String ln : lines) {
             String s = ln.trim();
             if (s.startsWith(".method") && s.contains("verifyIsolationViolation")) {
-                inM = true; out.add(ln); out.add("    .registers 3\n    return-void"); changed = true; continue;
+                inM = true;
+                out.add(ln);
+                out.add("    .registers 3\n    return-void\n");
+                changed = true;
+                continue;
             }
             if (s.startsWith(".method") && s.contains("canBeUpdate(")) {
-                inM = true; out.add(ln); out.add("    .registers 2\n    return-void"); changed = true; continue;
+                inM = true;
+                out.add(ln);
+                out.add("    .registers 2\n    return-void\n");
+                changed = true;
+                continue;
             }
-            if (inM && s.startsWith(".end method")) { out.add(ln); inM = false; continue; }
+            if (inM && s.startsWith(".end method")) {
+                out.add(ln);
+                inM = false;
+                continue;
+            }
             if (inM) continue;
             out.add(ln);
         }
-        if (changed) { writeUtf8(f, String.join("\n", out) + "\n"); recordPatch(f.getFileName().toString(), "bloqueios MIUI"); }
-        else recordSkip(f.getFileName().toString(), "sem padrao correspondente");
-    }
-
-    private void replaceMethodBody(Path file, String methodNeedle, String body, String detail) throws IOException {
-        List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-        List<String> out = new ArrayList<>();
-        boolean inM = false, changed = false;
-        for (String ln : lines) {
-            String s = ln.trim();
-            if (s.startsWith(".method") && s.contains(methodNeedle)) { inM = true; out.add(ln); out.add(body.stripTrailing()); changed = true; continue; }
-            if (inM && s.startsWith(".end method")) { out.add(ln); inM = false; continue; }
-            if (inM) continue;
-            out.add(ln);
-        }
-        if (changed) { writeUtf8(file, String.join("\n", out) + "\n"); recordPatch(file.getFileName().toString(), detail); }
-        else recordSkip(file.getFileName().toString(), "sem padrao correspondente");
-    }
-
-    private void applyFixNotifDelay() throws IOException {
-        List<Path> pkSmali = listSmaliDirs(workDir.resolve("powerkeeper_unpacked"));
-        if (pkSmali.isEmpty()) {
-            recordSkip("GmsObserver.smali", "powerkeeper_unpacked ou smali nao encontrado");
+        if (changed) {
+            writeUtf8(f, String.join("", out));
+            recordPatch(f.getFileName().toString(), "bloqueios MIUI neutralizados");
         } else {
-            List<Path> gmsTargets = findAllInRoots(pkSmali, "GmsObserver.smali", "");
-            if (gmsTargets.isEmpty()) {
-                recordSkip("GmsObserver.smali", "nao encontrado em PowerKeeper.apk");
-            } else {
-                Pattern mPat = Pattern.compile("(^[ \\t]*\\.method[^\\r\\n]*\\bnotifyFrameworkGmsNetworkChanged\\(Z\\)V\\b[^\\r\\n]*\\r?\\n)(.*?)(^[ \\t]*\\.end method\\b)", Pattern.MULTILINE | Pattern.DOTALL);
-                Pattern pairPat = Pattern.compile("([ \\t]*)const/4\\s+v0,\\s*0x1\\s*\\r?\\n(?:[ \\t]*\\r?\\n)*([ \\t]*)xor-int/2addr\\s+p1,\\s*v0");
-                for (Path tgt : gmsTargets) {
-                    String txt = readUtf8(tgt);
-                    Matcher m = mPat.matcher(txt);
-                    if (!m.find()) { recordSkip(tgt.getFileName().toString(), "metodo notifyFrameworkGmsNetworkChanged nao encontrado"); continue; }
-                    Matcher pm = pairPat.matcher(m.group(2));
-                    int cnt = 0;
-                    StringBuffer sb = new StringBuffer();
-                    while (pm.find()) {
-                        pm.appendReplacement(sb, Matcher.quoteReplacement(pm.group(1) + "const/4 p1, 0x0\n\n" + pm.group(1) + "const/4 v0, 0x1"));
-                        cnt++;
-                    }
-                    pm.appendTail(sb);
-                    if (cnt > 0) {
-                        writeUtf8(tgt, txt.substring(0, m.start(2)) + sb + txt.substring(m.end(2)));
-                        recordPatch(tgt.getFileName().toString(), "notifyFrameworkGmsNetworkChanged ajustado (" + cnt + ")");
-                    } else recordSkip(tgt.getFileName().toString(), "sequencia nao encontrada");
-                }
-            }
-        }
-
-        List<Path> miSmali = listSmaliDirs(workDir.resolve("miui_services_unpacked"));
-        if (miSmali.isEmpty()) {
-            recordSkip("miui-services.jar", "miui_services_unpacked ou smali nao encontrado");
-        } else {
-            patchIntlPairs(miSmali, "BroadcastQueueModernStubImpl.smali", Arrays.asList(
-                new String[]{"sget-boolean v0, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "const/4 v1, 0x0", "const/4 v0, 0x1"},
-                new String[]{"sget-boolean v0, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "if-nez v0, :cond_30", "const/4 v0, 0x1"},
-                new String[]{"sget-boolean v2, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "if-eqz v2, :cond_37", "const/4 v2, 0x1"},
-                new String[]{"sget-boolean v0, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "if-nez v0, :cond_161", "const/4 v0, 0x1"}
-            ));
-            patchIntlPairs(miSmali, "ProcessManagerService.smali", Collections.singletonList(
-                new String[]{"sget-boolean v0, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "const/4 v2, 0x0", "const/4 v0, 0x1"}
-            ));
-            patchIntlAfter(miSmali, "ProcessSceneCleaner.smali", Arrays.asList(
-                new String[]{"sget-boolean v4, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "const/4 v4, 0x1"},
-                new String[]{"sget-boolean v2, Lmiui/os/Build;->IS_INTERNATIONAL_BUILD:Z", "const/4 v2, 0x1"}
-            ));
-        }
-
-        List<Path> uiSmali = listSmaliDirs(workDir.resolve("miui_systemui_unpacked"));
-        if (uiSmali.isEmpty()) {
-            recordSkip("MiuiSystemUI.apk", "miui_systemui_unpacked ou smali nao encontrado");
-        } else {
-            List<Path> nuTargets = findAllInRoots(uiSmali, "NotificationUtil.smali", "");
-            if (nuTargets.isEmpty()) {
-                recordSkip("NotificationUtil.smali", "nao encontrado em MiuiSystemUI.apk");
-            } else {
-                Pattern mPat = Pattern.compile("(^[ \\t]*\\.method[^\\r\\n]*\\bisEmptySummary\\(Lcom/android/systemui/statusbar/notification/collection/NotificationEntry;\\)Z[^\\r\\n]*\\r?\\n)(.*?)(^[ \\t]*\\.end method\\b)", Pattern.MULTILINE | Pattern.DOTALL);
-                Pattern v4Pat = Pattern.compile("^[ \\t]*sget-boolean\\s+v4,\\s*Lcom/miui/utils/configs/MiuiConfigs;->IS_INTERNATIONAL_BUILD:Z[ \\t]*$", Pattern.MULTILINE);
-                for (Path tgt : nuTargets) {
-                    String txt = readUtf8(tgt);
-                    Matcher m = mPat.matcher(txt);
-                    if (!m.find()) { recordSkip(tgt.getFileName().toString(), "isEmptySummary nao encontrado"); continue; }
-                    Matcher vm = v4Pat.matcher(m.group(2));
-                    int cnt = 0;
-                    StringBuffer sb = new StringBuffer();
-                    while (vm.find()) { vm.appendReplacement(sb, "    const/4 v4, 0x1"); cnt++; }
-                    vm.appendTail(sb);
-                    if (cnt > 0) {
-                        writeUtf8(tgt, txt.substring(0, m.start(2)) + sb + txt.substring(m.end(2)));
-                        recordPatch(tgt.getFileName().toString(), "isEmptySummary -> const/4 v4, 0x1 (" + cnt + ")");
-                    } else recordSkip(tgt.getFileName().toString(), "IS_INTERNATIONAL_BUILD nao encontrado");
-                }
-            }
-
-            List<Path> nsmTargets = findAllInRoots(uiSmali, "NotificationSettingsManager.smali", "com/miui/systemui/notification/");
-            if (nsmTargets.isEmpty()) nsmTargets = findAllInRoots(uiSmali, "NotificationSettingsManager.smali", "");
-            if (nsmTargets.isEmpty()) {
-                recordSkip("NotificationSettingsManager.smali", "nao encontrado em MiuiSystemUI.apk");
-            } else {
-                Pattern v0Pat = Pattern.compile("^[ \\t]*sget-boolean\\s+v0,\\s*Lcom/miui/utils/configs/MiuiConfigs;->IS_INTERNATIONAL_BUILD:Z[ \\t]*$", Pattern.MULTILINE);
-                for (Path tgt : nsmTargets) {
-                    String txt = readUtf8(tgt);
-                    Matcher vm = v0Pat.matcher(txt);
-                    int cnt = 0;
-                    StringBuffer sb = new StringBuffer();
-                    while (vm.find()) { vm.appendReplacement(sb, "    const/4 v0, 0x1"); cnt++; }
-                    vm.appendTail(sb);
-                    if (cnt > 0) { writeUtf8(tgt, sb.toString()); recordPatch(tgt.getFileName().toString(), "IS_INTERNATIONAL_BUILD -> const/4 v0, 0x1 (" + cnt + ")"); }
-                    else recordSkip(tgt.getFileName().toString(), "IS_INTERNATIONAL_BUILD nao encontrado");
-                }
-            }
+            recordSkip(f.getFileName().toString(), "sem padrao correspondente");
         }
     }
 
-    private void patchIntlPairs(List<Path> roots, String fileName, List<String[]> pairs) throws IOException {
-        List<Path> targets = findAllInRoots(roots, fileName, "");
-        if (targets.isEmpty()) { recordSkip(fileName, "nao encontrado"); return; }
-        for (Path tgt : targets) {
-            String txt = readUtf8(tgt);
-            int total = 0;
-            for (String[] pair : pairs) {
-                Pattern p = Pattern.compile("(^[ \\t]*" + Pattern.quote(pair[0]) + "[ \\t]*\\r?\\n)((?:[ \\t]*\\r?\\n)*)(^[ \\t]*" + Pattern.quote(pair[1]) + "[ \\t]*)", Pattern.MULTILINE);
-                Matcher m = p.matcher(txt);
-                StringBuffer sb = new StringBuffer();
-                while (m.find()) {
-                    String gap = m.group(2);
-                    if (gap.contains(pair[2]) || m.group(3).contains(pair[2])) { m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0))); continue; }
-                    m.appendReplacement(sb, Matcher.quoteReplacement(m.group(1) + (gap.isEmpty() ? "\n\n" : gap) + "    " + pair[2] + "\n\n" + m.group(3)));
-                    total++;
-                }
-                m.appendTail(sb);
-                txt = sb.toString();
-            }
-            if (total > 0) { writeUtf8(tgt, txt); recordPatch(tgt.getFileName().toString(), total + " condicao(oes) ajustada(s)"); }
-            else recordSkip(tgt.getFileName().toString(), "nenhum padrao correspondente");
+    // ==================== PIPELINE ====================
+    public void applySelectedPatch() throws IOException {
+        switch (mode) {
+            case "sysfix":
+                System.out.println("\nAplicando Correcao Internal Error Android System (API " + apiLevel + ")...");
+                applyAndroidSystemFix();
+                break;
+            case "fpsprops":
+                System.out.println("\nAplicando Spoof Games unlock Graficos e FPS (API " + apiLevel + ")...");
+                applyFpsPropsPatch();
+                break;
+            case "devicelevel":
+                System.out.println("\nAplicando Unlock DeviceLevel (v:1,c:3,g:3) (API " + apiLevel + ")...");
+                applyDeviceLevelPatch();
+                break;
+            case "oneplus_clock":
+                System.out.println("\nAplicando Adicionar Clock OnePlus em MiuiSystemUI.apk (API " + apiLevel + ")...");
+                applyOneplusClockPatch();
+                break;
+            default:
+                System.out.println("\nAplicando DSV (Android " + androidVersion + " / API " + apiLevel + ")...");
+                applyDsvA16();
+                break;
         }
+
+        Path reportPath = outputDir.resolve(reportName);
+        writeUtf8(reportPath, buildJsonReport());
+        System.out.println("Relatorio salvo em: " + reportPath);
     }
 
-    private void patchIntlAfter(List<Path> roots, String fileName, List<String[]> items) throws IOException {
-        List<Path> targets = findAllInRoots(roots, fileName, "");
-        if (targets.isEmpty()) { recordSkip(fileName, "nao encontrado"); return; }
-        for (Path tgt : targets) {
-            String txt = readUtf8(tgt);
-            int total = 0;
-            for (String[] item : items) {
-                Pattern p = Pattern.compile("(^[ \\t]*" + Pattern.quote(item[0]) + "[ \\t]*\\r?\\n)((?:[ \\t]*\\r?\\n)*)(^[ \\t]*[^\\r\\n]*)", Pattern.MULTILINE);
-                Matcher m = p.matcher(txt);
-                StringBuffer sb = new StringBuffer();
-                while (m.find()) {
-                    String gap = m.group(2), tail = m.group(3);
-                    if (gap.contains(item[1]) || tail.trim().equals(item[1])) { m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0))); continue; }
-                    m.appendReplacement(sb, Matcher.quoteReplacement(m.group(1) + "\n    " + item[1] + "\n\n" + tail));
-                    total++;
-                }
-                m.appendTail(sb);
-                txt = sb.toString();
-            }
-            if (total > 0) { writeUtf8(tgt, txt); recordPatch(tgt.getFileName().toString(), total + " condicao(oes) ajustada(s)"); }
-            else recordSkip(tgt.getFileName().toString(), "nenhum padrao correspondente");
-        }
-    }
+    public void repackAllClasses() {
+        System.out.println("\nRecompilando classes DEX (Android " + androidVersion + ")");
+        for (Map.Entry<String, String> entry : unpackDirs.entrySet()) {
+            String jarName = entry.getKey();
+            if (!targetJars.contains(jarName)) continue;
 
-    private List<Path> findByName(Path root, String name) throws IOException {
-        if (!Files.isDirectory(root)) return Collections.emptyList();
-        try (var stream = Files.walk(root)) {
-            return stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().equals(name)).sorted().toList();
-        }
-    }
+            Path dir = workDir.resolve(entry.getValue());
+            List<Path> smaliDirs = listSmaliDirs(dir);
+            if (smaliDirs.isEmpty()) continue;
 
-    private Path findFirstByName(List<Path> roots, String name) throws IOException {
-        for (Path r : roots) {
-            List<Path> found = findByName(r, name);
-            if (!found.isEmpty()) return found.get(0);
-        }
-        return null;
-    }
-
-    private List<Path> findAllInRoots(List<Path> roots, String name, String pathContains) throws IOException {
-        List<Path> out = new ArrayList<>();
-        for (Path r : roots) {
-            for (Path p : findByName(r, name)) {
-                String norm = p.toString().replace("\\", "/");
-                if (pathContains.isEmpty() || norm.contains(pathContains)) out.add(p);
-            }
-        }
-        return out;
-    }
-
-    private void unzip(Path zipFile, Path destDir) throws IOException {
-        deleteRecursive(destDir);
-        Files.createDirectories(destDir);
-        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(Files.newInputStream(zipFile)))) {
-            ZipEntry e;
-            while ((e = zis.getNextEntry()) != null) {
-                Path out = destDir.resolve(e.getName()).normalize();
-                if (e.isDirectory()) Files.createDirectories(out);
-                else {
-                    Files.createDirectories(out.getParent());
-                    Files.copy(zis, out, StandardCopyOption.REPLACE_EXISTING);
-                }
-            }
-        }
-    }
-
-    private void repackAligned(Path sourceDir, Path outFile, boolean isApk) throws IOException {
-        List<Path> files;
-        try (var stream = Files.walk(sourceDir)) {
-            files = stream.filter(Files::isRegularFile).sorted().toList();
-        }
-        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(outFile)))) {
-            for (Path f : files) {
-                String rel = sourceDir.relativize(f).toString().replace("\\", "/");
-                byte[] data = Files.readAllBytes(f);
-                ZipEntry ze = new ZipEntry(rel);
-                if (!isApk || "resources.arsc".equals(rel)) {
-                    ze.setMethod(ZipEntry.STORED);
-                    ze.setSize(data.length);
-                    ze.setCompressedSize(data.length);
-                    CRC32 crc = new CRC32();
-                    crc.update(data);
-                    ze.setCrc(crc.getValue());
+            System.out.println("\n  Recompilando DEX de " + jarName + "...");
+            boolean hasError = false;
+            for (Path smaliDir : smaliDirs) {
+                String outName = smaliDir.getFileName().toString().replaceFirst("^smali_", "") + ".dex";
+                Path outDex = smaliDir.getParent().resolve(outName);
+                boolean ok = runSmali(smaliDir, outDex);
+                if (ok) {
+                    deleteRecursively(smaliDir);
                 } else {
-                    ze.setMethod(ZipEntry.DEFLATED);
+                    hasError = true;
+                    System.out.println("    " + tagErr("ERRO") + " " + jarName + ": erro em " + smaliDir.getFileName());
                 }
-                zos.putNextEntry(ze);
-                zos.write(data);
-                zos.closeEntry();
+            }
+            if (!hasError) {
+                System.out.println("    " + tagOk("OK") + " " + jarName + ": classes compiladas");
             }
         }
     }
 
-    private String readUtf8(Path p) throws IOException { return Files.readString(p, StandardCharsets.UTF_8); }
-    private void writeUtf8(Path p, String s) throws IOException { Files.writeString(p, s, StandardCharsets.UTF_8); }
+    public void repackAllJarFiles() throws IOException {
+        System.out.println("\nEmpacotando JARs/APKs (alinhamento 4-byte + ZIP_STORED em resources.arsc)");
+        for (Map.Entry<String, String> entry : unpackDirs.entrySet()) {
+            String jarName = entry.getKey();
+            if (!targetJars.contains(jarName)) continue;
 
-    private void deleteRecursive(Path path) throws IOException {
-        if (!Files.exists(path)) return;
-        try (var stream = Files.walk(path)) {
-            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            Path dirPath = workDir.resolve(entry.getValue());
+            if (!Files.isDirectory(dirPath)) continue;
+
+            Path outJar = workDir.resolve(jarName);
+            boolean isApk = jarName.toLowerCase(Locale.ROOT).endsWith(".apk");
+
+            List<Path> allFiles = new ArrayList<>();
+            Files.walkFileTree(dirPath, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    allFiles.add(file);
+                    return FileVisitResult.CONTINUE;
+                }
             });
+            allFiles.sort(Comparator.comparing(p -> dirPath.relativize(p).toString().replace('\\', '/')));
+
+            List<Path> storedFiles = new ArrayList<>();
+            List<Path> deflatedFiles = new ArrayList<>();
+            for (Path f : allFiles) {
+                String rel = dirPath.relativize(f).toString().replace('\\', '/');
+                if (!isApk || "resources.arsc".equals(rel)) {
+                    storedFiles.add(f);
+                } else {
+                    deflatedFiles.add(f);
+                }
+            }
+
+            try (CountingOutputStream cos = new CountingOutputStream(new BufferedOutputStream(Files.newOutputStream(outJar)));
+                 ZipOutputStream zos = new ZipOutputStream(cos)) {
+
+                for (Path f : storedFiles) {
+                    String rel = dirPath.relativize(f).toString().replace('\\', '/');
+                    writeAlignedStoredEntry(zos, cos, f, rel);
+                }
+                for (Path f : deflatedFiles) {
+                    String rel = dirPath.relativize(f).toString().replace('\\', '/');
+                    ZipEntry ze = new ZipEntry(rel);
+                    ze.setMethod(ZipEntry.DEFLATED);
+                    zos.putNextEntry(ze);
+                    Files.copy(f, zos);
+                    zos.closeEntry();
+                }
+            }
+
+            Path finalOut = outputDir.resolve(jarName);
+            Files.copy(outJar, finalOut, StandardCopyOption.REPLACE_EXISTING);
+            System.out.println("  " + tagOk("OK") + " Salvo apenas o arquivo final: " + finalOut);
+            deleteRecursively(dirPath);
+        }
+    }
+
+    private static void writeAlignedStoredEntry(ZipOutputStream zos, CountingOutputStream cos, Path file, String arcname) throws IOException {
+        byte[] data = Files.readAllBytes(file);
+        ZipEntry ze = new ZipEntry(arcname);
+        ze.setMethod(ZipEntry.STORED);
+        ze.setSize(data.length);
+        ze.setCompressedSize(data.length);
+        CRC32 crc = new CRC32();
+        crc.update(data);
+        ze.setCrc(crc.getValue());
+
+        zos.flush();
+        long nextDataOffset = cos.getCount() + 30 + arcname.getBytes(StandardCharsets.UTF_8).length;
+        int padLen = (int) ((4 - (nextDataOffset % 4)) % 4);
+        if (padLen > 0) {
+            ze.setExtra(new byte[padLen]);
+        }
+        zos.putNextEntry(ze);
+        zos.write(data);
+        zos.closeEntry();
+    }
+
+    private static class CountingOutputStream extends FilterOutputStream {
+        private long count = 0;
+        CountingOutputStream(OutputStream out) { super(out); }
+        long getCount() { return count; }
+        @Override
+        public void write(int b) throws IOException { out.write(b); count++; }
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); count += len; }
+    }
+
+    public void cleanup() {
+        if (workDir != null) {
+            deleteRecursively(workDir);
+        }
+    }
+
+    private String buildJsonReport() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n");
+        sb.append("  \"mode\": \"").append(escapeJson(mode)).append("\",\n");
+        sb.append("  \"android_version\": ").append(androidVersion).append(",\n");
+        sb.append("  \"api_level\": ").append(apiLevel).append(",\n");
+        sb.append("  \"input_dir\": \"").append(escapeJson(inputDir.toString())).append("\",\n");
+        sb.append("  \"output_dir\": \"").append(escapeJson(outputDir.toString())).append("\",\n");
+        sb.append("  \"patched_files\": [\n");
+        for (int i = 0; i < patchedFiles.size(); i++) {
+            Map<String, String> m = patchedFiles.get(i);
+            sb.append("    {\"target\": \"").append(escapeJson(m.get("target")))
+              .append("\", \"detail\": \"").append(escapeJson(m.get("detail"))).append("\"}");
+            if (i < patchedFiles.size() - 1) sb.append(",");
+            sb.append("\n");
+        }
+        sb.append("  ],\n");
+        sb.append("  \"skipped_files\": [\n");
+        for (int i = 0; i < skippedFiles.size(); i++) {
+            Map<String, String> m = skippedFiles.get(i);
+            sb.append("    {\"target\": \"").append(escapeJson(m.get("target")))
+              .append("\", \"reason\": \"").append(escapeJson(m.get("reason"))).append("\"}");
+            if (i < skippedFiles.size() - 1) sb.append(",");
+            sb.append("\n");
+        }
+        sb.append("  ]\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    private static String escapeJson(String s) {
+        return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r");
+    }
+
+    private static String readUtf8(Path p) throws IOException {
+        return new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
+    }
+
+    private static void writeUtf8(Path p, String content) throws IOException {
+        Files.write(p, content.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static List<String> splitLinesKeepEnding(String text) {
+        List<String> lines = new ArrayList<>();
+        int start = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                lines.add(text.substring(start, i + 1));
+                start = i + 1;
+            }
+        }
+        if (start < text.length()) {
+            lines.add(text.substring(start));
+        }
+        return lines;
+    }
+
+    private static List<Path> findFilesByName(Path root, String exactName) {
+        List<Path> result = new ArrayList<>();
+        if (!Files.isDirectory(root)) return result;
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    if (exactName.equals(file.getFileName().toString())) {
+                        result.add(file);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException ignored) {}
+        result.sort(Comparator.comparing(Path::toString));
+        return result;
+    }
+
+    private static List<Path> findFilesByExt(Path root, String ext) throws IOException {
+        List<Path> result = new ArrayList<>();
+        if (!Files.isDirectory(root)) return result;
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (file.getFileName().toString().endsWith(ext)) {
+                    result.add(file);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return result;
+    }
+
+    private static void deleteRecursively(Path path) {
+        if (path == null || !Files.exists(path)) return;
+        try {
+            Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    Files.deleteIfExists(file);
+                    return FileVisitResult.CONTINUE;
+                }
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
+                    Files.deleteIfExists(dir);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException ignored) {}
+    }
+
+    public static void main(String[] args) {
+        String mode = args.length > 0 ? args[0] : "dsv16";
+        String baseArg = args.length > 1 ? args[1] : "/data/local/UnpackerDSV_MOD";
+        Path basePath = Paths.get(baseArg);
+
+        Main app = new Main(mode, 16, basePath);
+        try {
+            if (!app.initDirs()) System.exit(1);
+            if (!app.checkTools()) System.exit(1);
+            List<String> existing = app.checkTargetFiles();
+            if (!existing.isEmpty()) {
+                for (String jar : existing) {
+                    app.unpackJar(jar);
+                }
+                app.applySelectedPatch();
+                app.repackAllClasses();
+                app.repackAllJarFiles();
+                System.out.println("\n" + tagOk("OK") + " Concluido! Arquivos finais em: " + app.outputDir);
+            }
+        } catch (Exception e) {
+            System.out.println(tagErr("ERRO") + " Excecao fatal: " + e.getMessage());
+            e.printStackTrace();
+            System.exit(1);
+        } finally {
+            app.cleanup();
         }
     }
 }
