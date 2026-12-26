@@ -216,15 +216,14 @@ public class Main {
                 }
             }
             System.out.println(tagOk("OK") + " " + jarFile + " extraido em " + outDir.getFileName());
-            unpackDexFiles(outDir, jarFile);
-            return true;
+            return unpackDexFiles(outDir, jarFile);
         } catch (Exception e) {
             System.out.println(tagErr("ERRO") + " Falha ao extrair " + jarFile + ": " + e.getMessage());
             return false;
         }
     }
 
-    private void unpackDexFiles(Path jarDir, String jarName) throws IOException {
+    private boolean unpackDexFiles(Path jarDir, String jarName) throws IOException {
         List<Path> dexFiles = findFilesByExt(jarDir, ".dex");
         dexFiles.sort((a, b) -> {
             String na = a.getFileName().toString();
@@ -237,7 +236,7 @@ public class Main {
 
         if (dexFiles.isEmpty()) {
             System.out.println("[INFO] Sem arquivos DEX em " + jarName);
-            return;
+            return true;
         }
 
         int threads = Math.min(2, dexFiles.size());
@@ -262,13 +261,20 @@ public class Main {
         }
 
         pool.shutdown();
+        boolean allOk = true;
         for (Future<String> f : futures) {
             try {
-                System.out.println(f.get());
+                String line = f.get();
+                System.out.println(line);
+                if (line.contains("Falha no baksmali")) {
+                    allOk = false;
+                }
             } catch (Exception e) {
+                allOk = false;
                 System.out.println("  " + tagErr("ERRO") + " Excecao na decompilacao paralela: " + e.getMessage());
             }
         }
+        return allOk;
     }
 
     private boolean runBaksmali(Path dexPath, Path smaliDir) {
@@ -1627,8 +1633,15 @@ public class Main {
             if (!app.checkTools()) System.exit(1);
             List<String> existing = app.checkTargetFiles();
             if (!existing.isEmpty()) {
+                boolean unpackedOk = true;
                 for (String jar : existing) {
-                    app.unpackJar(jar);
+                    if (!app.unpackJar(jar)) {
+                        unpackedOk = false;
+                    }
+                }
+                if (!unpackedOk) {
+                    System.out.println("\n" + tagErr("ERRO") + " Falha na extracao/decompilacao DEX. Empacotamento cancelado.");
+                    return;
                 }
                 app.applySelectedPatch();
                 if (app.repackAllClasses()) {
