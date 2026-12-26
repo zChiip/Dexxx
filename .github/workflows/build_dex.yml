@@ -18,15 +18,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Prepare libs and build dirs
+      - name: Download smali & baksmali fatjars
         run: |
           mkdir -p libs build/classes build/dex build/baksmali_dex build/smali_dex
-          if [ ! -f "libs/smali.jar" ]; then
-            curl -fL -o libs/smali.jar https://bitbucket.org/JesusFreke/smali/downloads/smali-2.5.2.jar
-          fi
-          if [ ! -f "libs/baksmali.jar" ]; then
-            curl -fL -o libs/baksmali.jar https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar
-          fi
+          curl -fL -o libs/smali.jar https://bitbucket.org/JesusFreke/smali/downloads/smali-2.5.2.jar
+          curl -fL -o libs/baksmali.jar https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar
+          unzip -t libs/smali.jar >/dev/null
+          unzip -t libs/baksmali.jar >/dev/null
 
       - name: Compile Main.java
         run: |
