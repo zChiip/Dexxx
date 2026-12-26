@@ -1,0 +1,88 @@
+name: Build patcher.dex
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Cache libs
+        uses: actions/cache@v4
+        with:
+          path: libs
+          key: smali-2.5.2-v3
+
+      - name: Download smali and baksmali
+        run: |
+          mkdir -p libs build/merged/smali build/merged/baksmali build/classes build/dex dist
+          VER="2.5.2"
+          BASE="https://repo1.maven.org/maven2/org/smali"
+          if [ ! -f libs/smali.jar ]; then
+            curl -fL -o libs/smali.jar "${BASE}/smali/${VER}/smali-${VER}-fat.jar" || curl -fL -o libs/smali.jar "https://bitbucket.org/JesusFreke/smali/downloads/smali-${VER}.jar"
+          fi
+          if [ ! -f libs/baksmali.jar ]; then
+            curl -fL -o libs/baksmali.jar "${BASE}/baksmali/${VER}/baksmali-${VER}-fat.jar" || curl -fL -o libs/baksmali.jar "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-${VER}.jar"
+          fi
+          unzip -t libs/smali.jar >/dev/null
+          unzip -t libs/baksmali.jar >/dev/null
+
+      - name: Merge and deduplicate jars (baksmali guava wins)
+        run: |
+          rm -rf build/merged build/classes build/dex
+          mkdir -p build/merged/smali build/merged/baksmali build/merged/out build/classes build/dex dist
+          unzip -q libs/smali.jar -d build/merged/smali
+          unzip -q libs/baksmali.jar -d build/merged/baksmali
+          rm -rf build/merged/smali/META-INF/*.SF build/merged/smali/META-INF/*.DSA build/merged/smali/META-INF/*.RSA build/merged/baksmali/META-INF
+          python3 -c '
+import os, shutil
+def copy_tree(src, dst, skip_prefixes=()):
+    for r, _, fs in os.walk(src):
+        rel = os.path.relpath(r, src).replace("\\", "/")
+        if rel == ".":
+            rel = ""
+        out_dir = os.path.join(dst, rel) if rel else dst
+        os.makedirs(out_dir, exist_ok=True)
+        for f in fs:
+            p = (rel + "/" + f) if rel else f
+            if any(p.startswith(sp) for sp in skip_prefixes):
+                continue
+            shutil.copy2(os.path.join(r, f), os.path.join(out_dir, f))
+copy_tree("build/merged/smali", "build/merged/out", ("com/google/common/",))
+copy_tree("build/merged/baksmali", "build/merged/out")
+'
+          jar --create --file build/merged/smali-baksmali-merged.jar -C build/merged/out .
+
+      - name: Compile Main.java
+        run: |
+          javac -source 11 -target 11 -cp build/merged/smali-baksmali-merged.jar -d build/classes src/Main.java
+
+      - name: Build patcher.dex with D8
+        run: |
+          D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
+          java -Xmx3g -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 --output build/dex $(find build/classes -name "*.class") build/merged/smali-baksmali-merged.jar
+
+      - name: Package zip
+        run: |
+          if [ -d assets ]; then cp -r assets build/dex/; fi
+          (cd build/dex && zip -0 -r ../../dist/patcher.dex classes*.dex $([ -d assets ] && echo assets/))
+          cp run.sh dist/run.sh
+          chmod +x dist/run.sh
+          printf "%s\n" "1. Extraia patcher.dex e run.sh na mesma pasta." "2. Coloque os arquivos em input/." "3. Execute run.sh no MT Manager." > dist/instructions.txt
+          (cd dist && zip -r ../DSV_MTManager_Patcher.zip patcher.dex run.sh instructions.txt)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSV_MTManager_Patcher
+          path: DSV_MTManager_Patcher.zip
